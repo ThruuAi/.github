@@ -78,13 +78,13 @@ class Shape(unittest.TestCase):
         return found[0]
 
     def test_the_jobs_are_lane_plan_shard_and_the_verdict(self):
-        self.assertEqual(list(self.jobs), ['lane', 'plan', 'shard', 'ci'])
+        self.assertEqual(list(self.jobs), ['lane', 'plan', 'feed', 'shard', 'shard-feed', 'ci'])
 
     def test_the_verdict_is_named_ci_runs_always_and_needs_every_other_job(self):
         ci = self.jobs['ci']
         self.assertEqual(ci['name'], 'ci')
         self.assertEqual(ci['if'], '${{ always() }}')   # a skipped required check counts as passed
-        self.assertEqual(sorted(ci['needs']), ['lane', 'plan', 'shard'])
+        self.assertEqual(sorted(ci['needs']), ['feed', 'lane', 'plan', 'shard', 'shard-feed'])
 
     def test_no_other_job_is_named_ci(self):
         self.assertEqual([k for k, v in self.jobs.items() if v.get('name') == 'ci'], ['ci'])
@@ -98,7 +98,7 @@ class Shape(unittest.TestCase):
     def test_the_shards_need_a_green_plan_and_never_cancel_each_other(self):
         shard = self.jobs['shard']
         self.assertEqual(shard['needs'], 'plan')
-        self.assertEqual(shard['if'], "${{ needs.plan.result == 'success' }}")
+        self.assertEqual(shard['if'], "${{ needs.plan.result == 'success' && inputs.shard-restore == 'token' }}")
         self.assertIs(shard['strategy']['fail-fast'], False)
         self.assertEqual(list(shard['strategy']['matrix']), ['shard'])
         self.assertTrue(shard['strategy']['matrix']['shard'].startswith('${{ fromJSON(needs.plan.outputs.matrix'))

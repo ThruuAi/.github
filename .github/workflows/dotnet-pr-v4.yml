@@ -46,6 +46,21 @@
 # Everything the v2 header says about job-private NuGet folders, `global-json-sdk` and `static-checks-background` holds
 # unchanged for the lane and for the shards.
 #
+# SHARD-RESTORE (ThruuAi/omni237#7107, tier:senior). By default (`token`) a shard restores its packages itself, with the
+# package token in its Restore step, so a shard may only run on a machine that may hold the token (the shared builders). With
+# `shard-restore: artifact` a shard holds NO package secret and may run on a keyless pool (the OCI ARM slots, the Mac story-test
+# runner). The token moves to ONE job, `feed`, that runs on `runner-heavy` (the machines that already hold it for the lane):
+#   * `feed` executes nothing from the pull request. Its scripts are read from the BASE commit (the first parent of the merge
+#     checkout, `HEAD^1`: reviewed code on a protected branch) with `git archive`; the only things read from the pull request
+#     are the files named by `feed-data-files`, copied out as plain data. The caller's script downloads and verifies the private
+#     packages into a local, credential-free feed directory; the directory is uploaded as an artifact.
+#   * `shard-feed` is the shard job without the secret: it does not mention `secrets.` anywhere. It downloads the artifact,
+#     re-verifies it with the base's rebind script (the artifact crossed a job boundary), and restores with RestoreConfigFile
+#     pointing at the NuGet.config the rebind wrote, so the private packages come from the verified directory and nothing else
+#     private is reachable. Everything else in `shard-feed` is the shard job, step for step (governance/tests/pr-gate-v4-feed.test.py
+#     fails when the two drift).
+# The verdict is green only when the job pair that the mode selects is green and the other pair was skipped.
+#
 # SECURITY. Read-only token. The package-feed secret reaches the RESTORE steps only, so the build and the tests of the
 # pull request's own code run without it. Callers pin this file by commit SHA.
 name: dotnet-pr-v4
@@ -215,6 +230,49 @@ on:
         type: number
         required: false
         default: 0
+      shard-restore:
+        description: >-
+          How a shard gets its packages. `token` (the default, every existing caller): the shard restores with the package
+          token in its Restore step. `artifact`: the `feed` job downloads and verifies the private packages once, with the
+          token, on `runner-heavy`, and each shard restores from that verified directory and holds no package secret, so a
+          shard may run on a keyless runner. `artifact` needs `feed-tools-path`, `feed-download-script` and `feed-rebind-script`.
+          Any other value fails `plan`.
+        type: string
+        required: false
+        default: token
+      feed-tools-path:
+        description: >-
+          With `shard-restore: artifact`. Directory of the repository (for example infra/ci) that holds the two feed scripts. It
+          is read from the BASE commit of the pull request, never from the pull request, so a pull request cannot change the code
+          that runs with the token. Must exist at the base, or the run fails.
+        type: string
+        required: false
+        default: ""
+      feed-download-script:
+        description: >-
+          With `shard-restore: artifact`. Script inside `feed-tools-path`, run by the `feed` job (the only step with the package
+          token) as `bash <script> <destination>` with GH_PACKAGES_TOKEN and FEED_CANDIDATE_DIR (the folder holding the files named by
+          `feed-data-files`, as data) in its environment. It must download the private packages into <destination> (which must not
+          exist), verify them, and leave the directory ready for the rebind script.
+        type: string
+        required: false
+        default: ""
+      feed-rebind-script:
+        description: >-
+          With `shard-restore: artifact`. Script inside `feed-tools-path`, run by every shard as `bash <script> <feed-directory>`
+          on a runner that holds no secret. It must re-verify the downloaded directory and write <feed-directory>/NuGet.config, the
+          only NuGet configuration the shard's restore reads. It must fail on anything unexpected.
+        type: string
+        required: false
+        default: ""
+      feed-data-files:
+        description: >-
+          With `shard-restore: artifact`. Files of the pull request (repository-relative paths, one per line) that the download
+          script reads as DATA (for example release/sm360-consumed-set.json). They are copied out of the merge commit as plain files,
+          at most 1 MiB each, and nothing else of the pull request is visible to the script.
+        type: string
+        required: false
+        default: ""
     secrets:
       GH_PACKAGES_TOKEN:
         description: Read-only token for the private package feed (read:packages).
@@ -678,6 +736,24 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
+      # A typo in the mode must not leave the gate with no shard job to run: it is a red plan, by name.
+      - name: Check the shard restore mode
+        env:
+          MODE: ${{ inputs.shard-restore }}
+          TOOLS: ${{ inputs.feed-tools-path }}
+          DOWNLOAD: ${{ inputs.feed-download-script }}
+          REBIND: ${{ inputs.feed-rebind-script }}
+          DATA: ${{ inputs.feed-data-files }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            token) ;;
+            artifact)
+              [ -n "$TOOLS" ] && [ -n "$DOWNLOAD" ] && [ -n "$REBIND" ] || { echo "::error::shard-restore is 'artifact' and feed-tools-path, feed-download-script or feed-rebind-script is empty"; exit 1; }
+              ;;
+            *) echo "::error::shard-restore is '$MODE': it must be 'token' or 'artifact'"; exit 1 ;;
+          esac
+
       - name: Shard matrix
         id: plan
         env:
@@ -726,12 +802,108 @@ jobs:
           echo "matrix=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           echo "count=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
 
+  # The package-authorised half of `shard-restore: artifact`: the only job of the shard path that holds the package token.
+  # It runs NO code of the pull request. Its scripts come from the base commit (`HEAD^1` of the merge checkout), the
+  # pull request supplies only the data files the caller names, copied out as plain files, and the pull request's checkout is
+  # deleted before the token step starts. It runs on `runner-heavy`, the machines the lane already trusts with the token.
+  feed:
+    name: feed
+    if: ${{ github.event_name == 'pull_request' && (github.base_ref == 'test' || github.base_ref == 'main' || github.base_ref == 'uat') && inputs.shard-restore == 'artifact' }}
+    runs-on: ${{ fromJSON(inputs.runner-heavy) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
+      - name: Refuse a GitHub-hosted runner
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
+            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+            exit 1
+          fi
+
+      - name: Check the feed inputs
+        env:
+          TOOLS: ${{ inputs.feed-tools-path }}
+          DOWNLOAD: ${{ inputs.feed-download-script }}
+          DATA: ${{ inputs.feed-data-files }}
+        run: |
+          set -euo pipefail
+          ok='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+          bad() { echo "::error::FAIL feed: $1" >&2; exit 1; }
+          check() {
+            [ -n "$1" ] && [ "${#1}" -le 200 ] && [[ $1 =~ $ok ]] || bad "'$1' is not a plain repository-relative path"
+            case "/$1/" in */../*|*//*|*/./*) bad "'$1' has an empty, '.' or '..' segment" ;; esac
+          }
+          check "$TOOLS"; check "$DOWNLOAD"
+          [ -n "$DATA" ] || bad "feed-data-files names no file"
+          while IFS= read -r f; do [ -z "$f" ] || check "$f"; done <<< "$DATA"
+
+      - name: Checkout (the pull request merged into its base; read, never run)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: candidate
+          persist-credentials: false
+          fetch-depth: 2
+
+      # Scripts from the BASE commit (the merge commit's first parent), data from the merge commit. Then the checkout is deleted.
+      - name: Take the scripts from the base commit and the data files from the pull request
+        env:
+          TOOLS: ${{ inputs.feed-tools-path }}
+          DOWNLOAD: ${{ inputs.feed-download-script }}
+          DATA: ${{ inputs.feed-data-files }}
+        run: |
+          set -euo pipefail
+          cd candidate
+          parents="$(git rev-list --parents -n 1 HEAD)"
+          [ "$(wc -w <<< "$parents")" -eq 3 ] || { echo "::error::FAIL feed: HEAD is not a merge of a pull request into its base" >&2; exit 1; }
+          tools="$RUNNER_TEMP/feed-tools"; data="$RUNNER_TEMP/feed-data"
+          rm -rf "$tools" "$data"; mkdir -p "$tools" "$data"
+          git archive 'HEAD^1' -- "$TOOLS" | tar -x -C "$tools"
+          [ -f "$tools/$TOOLS/$DOWNLOAD" ] && [ ! -L "$tools/$TOOLS/$DOWNLOAD" ] || { echo "::error::FAIL feed: $TOOLS/$DOWNLOAD is not a file at the base commit" >&2; exit 1; }
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            mode="$(git ls-tree HEAD -- "$f" | cut -d' ' -f1)"
+            case "$mode" in 100644|100755) ;; *) echo "::error::FAIL feed: $f is not a regular file in the pull request" >&2; exit 1 ;; esac
+            mkdir -p "$data/$(dirname "$f")"
+            git cat-file blob "HEAD:$f" > "$data/$f"
+            [ "$(wc -c < "$data/$f")" -le 1048576 ] || { echo "::error::FAIL feed: $f is over 1 MiB" >&2; exit 1; }
+          done <<< "$DATA"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf candidate
+
+      # The ONLY step of the shard path that sees the package token. The script is the base commit's, the data is inert.
+      - name: Download and verify the private packages
+        timeout-minutes: 10
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+          TOOLS: ${{ inputs.feed-tools-path }}
+          DOWNLOAD: ${{ inputs.feed-download-script }}
+        run: |
+          set +x
+          set -euo pipefail
+          cd "$RUNNER_TEMP/feed-tools"
+          FEED_CANDIDATE_DIR="$RUNNER_TEMP/feed-data" bash "$RUNNER_TEMP/feed-tools/$TOOLS/$DOWNLOAD" "$RUNNER_TEMP/verified-feed"
+          [ -d "$RUNNER_TEMP/verified-feed" ] || { echo "::error::FAIL feed: the download script produced no directory" >&2; exit 1; }
+
+      - name: Hand the verified feed to the tokenless shards
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # Named per run, not per attempt: "Re-run failed jobs" re-runs one shard without re-running this job, and the
+          # shard must still find the artifact. "Re-run all jobs" runs this job again, so the upload overwrites.
+          name: shard-feed-${{ github.run_id }}
+          overwrite: true
+          path: ${{ runner.temp }}/verified-feed
+          retention-days: 1
+          if-no-files-found: error
+
   # The test shards of the test and uat gates: one job per matrix entry, each restoring the lane's caches, building only
-  # its test project and running its filter.
+  # its test project and running its filter. This is the `shard-restore: token` job (the default): its Restore step holds
+  # the package token. `shard-feed` below is the same job without the secret.
   shard:
     name: ${{ matrix.shard.label }}
     needs: plan
-    if: ${{ needs.plan.result == 'success' }}
+    if: ${{ needs.plan.result == 'success' && inputs.shard-restore == 'token' }}
     runs-on: ${{ fromJSON(matrix.shard.runner) }}
     timeout-minutes: ${{ inputs.shard-timeout-minutes }}
     permissions:
@@ -936,10 +1108,256 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The `shard-restore: artifact` job: `shard` without the package secret (it does not mention `secrets.` at all), restoring from the
+  # directory `feed` verified. Every step but the restore is the shard's, and governance/tests/pr-gate-v4-feed.test.py keeps it so.
+  shard-feed:
+    name: ${{ matrix.shard.label }}
+    needs: [plan, feed]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.feed.result == 'success' && inputs.shard-restore == 'artifact' }}
+    runs-on: ${{ fromJSON(matrix.shard.runner) }}
+    timeout-minutes: ${{ inputs.shard-timeout-minutes }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The placeholder only keeps the expression valid when the plan was skipped (the dev gate); `if` then skips the job.
+        shard: ${{ fromJSON(needs.plan.outputs.matrix || '[{"label":"none","project":"","filter":"","runner":"[]"}]') }}
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+      MSBUILDDISABLENODEREUSE: "1"
+    steps:
+      # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
+      - name: Refuse a GitHub-hosted runner
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
+            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+            exit 1
+          fi
+
+      # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
+      - name: Use job-owned NuGet locations
+        if: inputs.job-private-nuget
+        run: |
+          printf 'NUGET_PACKAGES=%s/nuget-packages\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'NUGET_HTTP_CACHE_PATH=%s/nuget-http-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Fail unless the NuGet locations are job-owned
+        if: inputs.job-private-nuget
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "FAIL RUNNER_TEMP is unset or empty" >&2
+            exit 1
+          fi
+          for name in NUGET_PACKAGES NUGET_HTTP_CACHE_PATH; do
+            value="${!name:-}"
+            echo "$name=${value:-<unset>}"
+            case "$value" in
+              *..*) echo "FAIL $name contains '..'" >&2; exit 1 ;;
+              "$RUNNER_TEMP"/?*) ;;
+              *) echo "FAIL $name is '${value:-<unset>}', not a folder under RUNNER_TEMP ($RUNNER_TEMP): this job would read the runner account's NuGet state" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Checkout (the pull request merged into its base)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # `global-json-sdk` (first, BEFORE the static checks start, so the download has the runner to itself: with the
+      # background checks running beside it the same install took 24 s instead of 12): the SDK global.json names, installed on its own under $RUNNER_TEMP/dotnet (setup-dotnet
+      # adds it to PATH and sets DOTNET_ROOT, and the `dotnet` host only sees the SDKs beside it, so this is the one
+      # SDK every later step resolves). The path is the same on every runner, like the NuGet folder above.
+      - name: Pinned .NET SDK (the version global.json names, same install path on every runner)
+        if: inputs.incremental && inputs.global-json-sdk
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+
+      # Without `global-json-sdk` the runner image carries the SDK (global.json says latestPatch of 10.0.101 and the
+      # image ships a newer 10.0.x; a roll of the image changes the patch). Fail closed if the image has none. With it,
+      # the version must be exactly the one global.json names.
+      - name: .NET SDK from the image (must satisfy global.json)
+        if: inputs.incremental
+        id: sdk
+        env:
+          PINNED: ${{ inputs.global-json-sdk }}
+        run: |
+          set -euo pipefail
+          v="$(dotnet --version)"      # resolves global.json; fails when no installed SDK satisfies it
+          if [ "$PINNED" = "true" ]; then
+            want="$(python3 -c 'import json; print(json.load(open("global.json"))["sdk"]["version"])')"
+            if [ "$v" != "$want" ]; then
+              echo "FAIL global-json-sdk: dotnet resolves $v but global.json names $want" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "SDK $v"
+
+      - name: Setup .NET (SDK from global.json, NuGet cache)
+        if: ${{ !inputs.incremental }}
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+      - name: NuGet packages (restore from the dev cache)
+        if: inputs.incremental
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          # The folder the compiled-output cache below was built against (see JOB-PRIVATE NUGET FOLDERS).
+          path: ${{ inputs.job-private-nuget && format('{0}/nuget-packages', runner.temp) || '~/.nuget/packages' }}
+          key: nuget-${{ runner.os }}-${{ hashFiles(inputs.cache-dependency-path) }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      # Compiled output of the dev tip (saved by the repository's dev push, never by a pull request:
+      # a cache written under a PR ref is invisible to every other PR). Prefix match picks the newest.
+      - name: Compiled output (restore obj/ from dev)
+        id: obj
+        if: inputs.incremental
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            src/**/obj
+            .ci-cache
+          key: obj-v1-${{ runner.os }}${{ runner.arch != 'X64' && format('-{0}', runner.arch) || '' }}-${{ steps.sdk.outputs.version }}-${{ github.sha }}
+          restore-keys: obj-v1-${{ runner.os }}${{ runner.arch != 'X64' && format('-{0}', runner.arch) || '' }}-${{ steps.sdk.outputs.version }}-
+
+      # Fail closed. The BASE's copy runs (the head must not choose how its own times are normalised).
+      # A missing copy at the base (the first adoption) or a missing cache leaves every file stamped
+      # "now", which rebuilds everything: slow, never wrong. A script that FAILS is a red job: it stamps
+      # old before it stamps new, and a half-done run would hide a changed file behind a stale output.
+      - name: Normalise file times against the cached tree
+        if: inputs.incremental
+        run: |
+          set -euo pipefail
+          if [ ! -s .ci-cache/tree-manifest.txt ]; then
+            echo "::warning::no compiled-output cache from the base branch; this is a cold build"
+            exit 0
+          fi
+          if ! git cat-file -e 'HEAD^1:.github/ci/normalise-mtimes.sh' 2>/dev/null; then
+            echo "::warning::normalise-mtimes.sh is not present at the base; this is a cold build"
+            exit 0
+          fi
+          git show 'HEAD^1:.github/ci/normalise-mtimes.sh' > "$RUNNER_TEMP/normalise-mtimes.sh"
+          bash "$RUNNER_TEMP/normalise-mtimes.sh" .ci-cache/tree-manifest.txt
+
+      # Same checkout as above, so the base commit (`HEAD^1`) is here: the verifier is the base's, never the pull request's.
+      - name: Receive the verified feed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: shard-feed-${{ github.run_id }}
+          path: ${{ runner.temp }}/verified-feed
+
+      - name: Take the feed scripts from the base commit
+        env:
+          TOOLS: ${{ inputs.feed-tools-path }}
+          REBIND: ${{ inputs.feed-rebind-script }}
+        run: |
+          set -euo pipefail
+          ok='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+          for p in "$TOOLS" "$REBIND"; do
+            [ -n "$p" ] && [ "${#p}" -le 200 ] && [[ $p =~ $ok ]] || { echo "::error::FAIL shard-feed: '$p' is not a plain repository-relative path" >&2; exit 1; }
+            case "/$p/" in */../*|*//*|*/./*) echo "::error::FAIL shard-feed: '$p' has an empty, '.' or '..' segment" >&2; exit 1 ;; esac
+          done
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] || { echo "::error::FAIL shard-feed: HEAD is not a merge of a pull request into its base" >&2; exit 1; }
+          rm -rf "$RUNNER_TEMP/feed-tools"; mkdir -p "$RUNNER_TEMP/feed-tools"
+          git archive 'HEAD^1' -- "$TOOLS" | tar -x -C "$RUNNER_TEMP/feed-tools"
+          [ -f "$RUNNER_TEMP/feed-tools/$TOOLS/$REBIND" ] && [ ! -L "$RUNNER_TEMP/feed-tools/$TOOLS/$REBIND" ] || { echo "::error::FAIL shard-feed: $TOOLS/$REBIND is not a file at the base commit" >&2; exit 1; }
+
+      # The artifact crossed a job boundary, so nothing about it is assumed: the base's script re-verifies it and writes the one
+      # NuGet.config the restore may read.
+      - name: Bind the restore to the verified feed
+        env:
+          TOOLS: ${{ inputs.feed-tools-path }}
+          REBIND: ${{ inputs.feed-rebind-script }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/feed-tools"
+          bash "$RUNNER_TEMP/feed-tools/$TOOLS/$REBIND" "$RUNNER_TEMP/verified-feed"
+          [ -f "$RUNNER_TEMP/verified-feed/NuGet.config" ] && [ ! -L "$RUNNER_TEMP/verified-feed/NuGet.config" ] || { echo "::error::FAIL shard-feed: the rebind script wrote no NuGet.config" >&2; exit 1; }
+
+      # No package secret exists in this job. RestoreConfigFile makes NuGet read that one file and not the tree's nuget.config,
+      # whose private feeds need the token. Only the shard's own test project is restored and built.
+      - name: Restore (verified feed only)
+        env:
+          RestoreConfigFile: ${{ runner.temp }}/verified-feed/NuGet.config
+          SOLUTION: ${{ inputs.solution }}
+          MSBUILD_ARGS: ${{ inputs.msbuild-args }}
+          INCREMENTAL: ${{ inputs.incremental }}
+          PROJECT: ${{ matrix.shard.project }}
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$MSBUILD_ARGS"
+          target="$SOLUTION"; [ "$INCREMENTAL" = "true" ] && target="$PROJECT"
+          dotnet restore "$target" --nologo -v q "${extra[@]}"
+
+      # The same flags as the lane's build, so the restored compiled output is reused the same way.
+      - name: Build (Release)
+        env:
+          SOLUTION: ${{ inputs.solution }}
+          MSBUILD_ARGS: ${{ inputs.msbuild-args }}
+          INCREMENTAL: ${{ inputs.incremental }}
+          PROJECT: ${{ matrix.shard.project }}
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$MSBUILD_ARGS"
+          flags=(); target="$SOLUTION"
+          if [ "$INCREMENTAL" = "true" ]; then
+            flags=(-m:2 -p:IncludeSourceRevisionInInformationalVersion=false -p:EnableSourceLink=false
+                   -p:EmbedUntrackedSources=false -p:CreateHardLinksForCopyLocalIfPossible=true)
+            target="$PROJECT"
+          fi
+          dotnet build "$target" -c Release --no-restore --nologo -v q -p:EnforceCodeStyleInBuild=false "${flags[@]}" "${extra[@]}"
+
+      # A filter that selects nothing must not pass: the TRX has to report at least one test.
+      - name: Test (${{ matrix.shard.label }})
+        id: test
+        env:
+          LABEL: ${{ matrix.shard.label }}
+          PROJECT: ${{ matrix.shard.project }}
+          FILTER: ${{ matrix.shard.filter }}
+          HANG: ${{ inputs.hang-timeout }}
+        run: |
+          set -euo pipefail
+          safe="${LABEL//[^A-Za-z0-9._-]/_}"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/trx"
+          mkdir -p "$out"
+          args=()
+          [ -n "$FILTER" ] && args+=(--filter "$FILTER")
+          dotnet test "$PROJECT" --no-build --no-restore -c Release --nologo "${args[@]}" \
+            --blame-hang --blame-hang-timeout "$HANG" --blame-hang-dump-type mini \
+            --logger "trx;LogFileName=$safe.trx" --logger "console;verbosity=normal" \
+            --results-directory "$out"
+          total="$(grep -o '<Counters total="[0-9]*"' "$out/$safe.trx" | head -n1 | grep -o '[0-9]*' || echo 0)"
+          echo "Shard $LABEL ran $total test(s)."
+          if [ "${total:-0}" -eq 0 ]; then
+            echo "::error::Shard $LABEL selected no tests (project $PROJECT, filter '$FILTER')."
+            exit 1
+          fi
+
+      - name: Upload test results (failure only)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trx-${{ steps.test.outputs.safe || 'shard' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trx/**
+          if-no-files-found: ignore
+          retention-days: 7
+
   # THE CHECK a ruleset requires (`<caller job> / ci`). It runs always: a required check that is skipped counts as passed.
   ci:
     name: ci
-    needs: [lane, plan, shard]
+    needs: [lane, plan, feed, shard, shard-feed]
     if: ${{ always() }}
     runs-on: ${{ fromJSON(inputs.runner-light) }}
     timeout-minutes: 5
@@ -960,20 +1378,36 @@ jobs:
           LANE: ${{ needs.lane.result }}
           PLAN: ${{ needs.plan.result }}
           SHARD: ${{ needs.shard.result }}
+          MODE: ${{ inputs.shard-restore }}
+          FEED: ${{ needs.feed.result }}
+          SHARD_FEED: ${{ needs.shard-feed.result }}
           COUNT: ${{ needs.plan.outputs.count }}
         run: |
           set -uo pipefail
-          echo "gate=$GATE lane=$LANE plan=$PLAN shards=$SHARD count=${COUNT:-none}"
+          MODE="${MODE:-token}"; FEED="${FEED:-skipped}"; SHARD_FEED="${SHARD_FEED:-skipped}"
+          echo "gate=$GATE mode=$MODE lane=$LANE plan=$PLAN feed=$FEED shards=$SHARD shards-feed=$SHARD_FEED count=${COUNT:-none}"
           bad=0
           problem() { echo "::error::$1"; bad=1; }
           [ "$LANE" = success ] || problem "the lane did not succeed ($LANE)"
           if [ "$GATE" = dev ]; then
             # The dev gate is the lane alone: a plan or a shard that ran there is a workflow defect, not a pass.
-            [ "$PLAN" = skipped ] && [ "$SHARD" = skipped ] || problem "the dev gate ran a plan or shards (plan=$PLAN shards=$SHARD)"
+            [ "$PLAN" = skipped ] && [ "$SHARD" = skipped ] && [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "the dev gate ran a plan or shards (plan=$PLAN shards=$SHARD feed=$FEED shards-feed=$SHARD_FEED)"
           else
             [ "$PLAN" = success ] || problem "the $GATE gate owes a shard plan and it did not succeed ($PLAN)"
             case "${COUNT:-}" in ''|*[!0-9]*|0) problem "the $GATE gate has no shards (count='${COUNT:-}')" ;; esac
-            [ "$SHARD" = success ] || problem "not every test shard succeeded ($SHARD)"
+            # The mode picks the job pair that must be green; the other pair must have been skipped, never run beside it.
+            case "$MODE" in
+              token)
+                [ "$SHARD" = success ] || problem "not every test shard succeeded ($SHARD)"
+                [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "shard-restore is token and the feed job ran (feed=$FEED shards-feed=$SHARD_FEED)"
+                ;;
+              artifact)
+                [ "$FEED" = success ] || problem "the verified feed was not produced ($FEED)"
+                [ "$SHARD_FEED" = success ] || problem "not every test shard succeeded ($SHARD_FEED)"
+                [ "$SHARD" = skipped ] || problem "shard-restore is artifact and the token shards ran (shards=$SHARD)"
+                ;;
+              *) problem "shard-restore is '$MODE'" ;;
+            esac
           fi
           if [ "$bad" -ne 0 ]; then exit 1; fi
           echo "pass: gate $GATE, lane green${COUNT:+, $COUNT shard(s) green}"
