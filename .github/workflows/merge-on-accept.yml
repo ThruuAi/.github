@@ -81,6 +81,14 @@ on:
         type: string
         required: false
         default: ''
+      trusted-apps:
+        description: >-
+          GitHub App slugs, one per line or comma-separated, whose `<slug>[bot]` comments count as a writer's
+          for `/merge` and `REVIEW ACCEPT` (GitHub reports no repository permission for an App bot). The
+          comment must also carry performed_via_github_app with that slug. Empty by default: no bot counts.
+        type: string
+        required: false
+        default: ''
       environment:
         description: >-
           The caller's environment that holds the App keys and ids (secrets AGENT_APP_PRIVATE_KEY and
@@ -211,6 +219,7 @@ jobs:
           STALE_GATE: ${{ inputs.stale-gate }}
           GATE_CHECK: ${{ inputs.gate-check }}
           REQUIRED_CHECKS: ${{ inputs.required-checks }}
+          TRUSTED_APPS: ${{ inputs.trusted-apps }}
         with:
           script: |
             const fs = require('fs');
@@ -222,6 +231,7 @@ jobs:
               staleGate: process.env.STALE_GATE,
               gateCheck: process.env.GATE_CHECK,
               requiredChecks: String(process.env.REQUIRED_CHECKS || '').split('\n').map((s) => s.trim()).filter(Boolean),
+              trustedApps: String(process.env.TRUSTED_APPS || '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
             };
             fs.writeFileSync(path.join(temp, 'merge-policy.json'), JSON.stringify(policy));
             const { owner, repo } = context.repo;

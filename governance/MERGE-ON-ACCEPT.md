@@ -45,6 +45,18 @@ its mutation proof.
 4. The caller's top-level `permissions` grant `contents: read`, `issues: read`, `pull-requests: write`, `checks: read` and `statuses: read`. Only the separate `report` job uses `pull-requests: write`: it posts the `Merged`/`FAIL` comment from the merge job's outputs. A pull request comment needs `pull-requests: write`; `issues: write` alone gets a 403, which the first live run (thruu-sale run 45777638566) showed.
 5. Merge the caller `.github/workflows/merge-on-accept.yml` into the default branch, pinned twice (`uses:` and `governance-ref`) to a merged commit of this repository's `test`.
 
+## Letting the org's App bots merge (`trusted-apps`)
+GitHub reports repository permission `none` for every GitHub App bot, even one whose installation has `contents: write`, so by default a bot's `/merge` or `REVIEW ACCEPT` is ignored. A caller can opt in with the optional input `trusted-apps`: App slugs, one per line or comma-separated. It is per caller and empty by default, which keeps today's behaviour exactly.
+
+```yaml
+    with:
+      trusted-apps: |
+        marvinamiranda-agent
+        marvinamiranda-reviewer
+```
+
+A comment counts as a writer's when its author is `<slug>[bot]` for a listed slug **and** the comment carries `performed_via_github_app.slug` equal to that slug (a user cannot take a login ending in `[bot]`, and the second field binds the comment to the App). It applies to both the `/merge` author and the `REVIEW ACCEPT` / `REVIEW CHANGES` authors, also in the recheck. Every other rule is unchanged: exact sha, unedited ACCEPT, latest verdict, required checks, stale gate. The workflow still does not compare the `/merge` author with the ACCEPT author, so one trusted App can post both; list only Apps you accept that for.
+
 ## Open question for the owner: the #849 stale-gate rule on dev
 The rule refuses a merge unless the newest green `gate` check tested the merge ref built on the current dev head. It is ported here behind the caller's `stale-gate` input. thruu-sale reads it from the repository variable `MERGE_STALE_GATE`, so switching it needs no code change.
 

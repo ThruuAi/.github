@@ -82,6 +82,21 @@ async function hasWrite(github, owner, repo, login, { strict = false } = {}) {
   }
 }
 
+// GitHub answers `none` for every GitHub App bot, even one whose installation has contents: write, so
+// hasWrite() can never pass a bot. A caller names the org Apps it trusts in policy.trustedApps (slugs). A comment
+// counts as a writer's when its author is `<slug>[bot]` for a listed slug AND the comment itself says it was
+// made by that App: a user cannot take a login ending in `[bot]`, and performed_via_github_app binds the
+// comment to the App. An empty list (the default) leaves hasWrite() as the only rule.
+function trustedApp(comment, policy) {
+  const slugs = (Array.isArray(policy && policy.trustedApps) ? policy.trustedApps : [])
+    .map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+  const login = comment && comment.user && comment.user.login;
+  const via = comment && comment.performed_via_github_app;
+  if (slugs.length === 0 || typeof login !== 'string' || !via || typeof via.slug !== 'string') return false;
+  const slug = via.slug.toLowerCase();
+  return slugs.includes(slug) && login.toLowerCase() === `${slug}[bot]`;
+}
+
 // The required checks of the base branch's rulesets, each with the App GitHub pins it to (integration_id), when any.
 // `extra` is the caller's pinned set, for a branch with no ruleset (the Mac's state/required-checks.tsv).
 async function requiredChecks(github, owner, repo, base, extra) {
@@ -265,7 +280,7 @@ async function commitOf(github, owner, repo, sha) {
 
 // The latest review verdict for `sha` among the comments posted before `beforeId`, by authors with write access
 // only (a reader cannot block a merge with a CHANGES comment, nor approve one with an ACCEPT).
-async function latestVerdict(github, owner, repo, prNumber, sha, beforeId) {
+async function latestVerdict(github, owner, repo, prNumber, sha, beforeId, policy = {}) {
   let comments;
   try {
     comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: prNumber, per_page: 100 });
@@ -273,7 +288,9 @@ async function latestVerdict(github, owner, repo, prNumber, sha, beforeId) {
     return { error: `Could not read the comments of #${prNumber} (${httpStatus(error)}).` };
   }
   const writers = new Map();
-  const isWriter = async (login) => {
+  const isWriter = async (c) => {
+    if (trustedApp(c, policy)) return true;
+    const login = c.user && c.user.login;
     if (!writers.has(login)) writers.set(login, await hasWrite(github, owner, repo, login, { strict: true }));
     return writers.get(login);
   };
@@ -284,7 +301,7 @@ async function latestVerdict(github, owner, repo, prNumber, sha, beforeId) {
     .sort((a, b) => a.c.id - b.c.id);
   const counted = [];
   try {
-    for (const x of candidates) if (await isWriter(x.c.user && x.c.user.login)) counted.push(x);
+    for (const x of candidates) if (await isWriter(x.c)) counted.push(x);
   } catch (error) {
     return { error: `Could not read a reviewer's permission (${httpStatus(error)}), so the verdicts cannot be weighed.` };
   }
@@ -303,7 +320,7 @@ async function judge({ github, owner, repo, prNumber, comment, policy = {} }) {
   const sha = parseCommand(comment.body);
   if (!sha) return fail('The command must be exactly `/merge <40-character sha>` on the first line.');
   const login = comment.user && comment.user.login;
-  if (!(await hasWrite(github, owner, repo, login))) return fail(`${login || 'The commenter'} does not have write access to ${owner}/${repo}, so the command is ignored.`);
+  if (!trustedApp(comment, policy) && !(await hasWrite(github, owner, repo, login))) return fail(`${login || 'The commenter'} does not have write access to ${owner}/${repo}, so the command is ignored.`);
 
   const read = await readPr(github, owner, repo, prNumber);
   if (read.error) return fail(read.error);
@@ -330,7 +347,7 @@ async function judge({ github, owner, repo, prNumber, comment, policy = {} }) {
 
   // The accepting review: the latest verdict for this sha by a writer, posted before this command, is an
   // unedited comment `REVIEW ACCEPT <sha>`.
-  const lv = await latestVerdict(github, owner, repo, prNumber, sha, comment.id);
+  const lv = await latestVerdict(github, owner, repo, prNumber, sha, comment.id, policy);
   if (lv.error) return fail(lv.error);
   const lastVerdict = lv.last;
   if (!lastVerdict) return fail(`No \`REVIEW ACCEPT ${sha}\` comment by someone with write access was posted before this command.`);
@@ -360,7 +377,7 @@ async function recheck({ github, owner, repo, verdict, policy = {} }) {
   if (pr.head.sha !== verdict.headSha) return `The head moved from ${verdict.headSha.slice(0, 8)} to ${pr.head.sha.slice(0, 8)} while the merge was prepared.`;
   if (pr.base.ref !== verdict.base) return `The base changed from ${verdict.base} to ${pr.base.ref} while the merge was prepared.`;
   // A writer's REVIEW CHANGES posted since the judge (any time before now) stops the merge.
-  const lv = await latestVerdict(github, owner, repo, verdict.pr, verdict.reviewedSha, Number.MAX_SAFE_INTEGER);
+  const lv = await latestVerdict(github, owner, repo, verdict.pr, verdict.reviewedSha, Number.MAX_SAFE_INTEGER, policy);
   if (lv.error) return lv.error;
   if (!lv.last || lv.last.v.verdict !== 'ACCEPT' || lv.last.c.id !== verdict.acceptId) return `A newer review of ${verdict.reviewedSha.slice(0, 8)} was posted while the merge was prepared.`;
   return checksProblem(github, owner, repo, pr, verdict.headSha, policy, { includeReview: true });
