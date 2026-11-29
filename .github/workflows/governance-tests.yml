@@ -16,9 +16,10 @@ jobs:
     # Pin ahead of GitHub's ubuntu-latest migration (2026-10-19 to 2026-11-19):
     # https://github.blog/changelog/2026-09-17-ubuntu-26-generally-available-and-latest-migration/
     runs-on: ubuntu-24.04
-    # 8 minutes: the job took about 190 s and the PR lane v2 proofs (ThruuAi/.github#9) add about 1.5 minutes on 2 cores;
-    # the first run of #10 hit the old 5 minute limit inside its mutation proof (run 43410741021, cancelled, not red).
-    timeout-minutes: 8
+    # 20 minutes (was 8): the job took about 190 s and the PR lane v2 proofs (ThruuAi/.github#9) add about 1.5 minutes on 2 cores;
+    # the first run of #10 hit the old 5 minute limit inside its mutation proof (run 43410741021, cancelled, not red). The
+    # shard-build once suite (ThruuAi/omni237#7169) adds 69 mutants that each run the 53 tests: about 6 minutes on 2 cores.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -83,6 +84,10 @@ jobs:
         run: python3 governance/tests/pr-gate-v4-feed.test.py
       - name: PR gate v4 shard-restore artifact, mutation proof
         run: python3 governance/tests/pr-gate-v4-feed.mutations.py
+      - name: PR gate v4 shard-build once (one build, the shards run its output; ThruuAi/omni237#7169)
+        run: python3 governance/tests/pr-gate-v4-once.test.py
+      - name: PR gate v4 shard-build once, mutation proof
+        run: python3 governance/tests/pr-gate-v4-once.mutations.py
       - name: shellcheck
         run: shellcheck governance/bootstrap.sh governance/identity/*.sh
       - name: identity manifests parse
