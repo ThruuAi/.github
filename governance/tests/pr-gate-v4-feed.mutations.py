@@ -83,7 +83,10 @@ MUTANTS = {
     'the restore ignores the verified config': sub("          RestoreConfigFile: ${{ runner.temp }}/verified-feed/NuGet.config\n", ""),
     'the restore reads the trees nuget.config': sub("          RestoreConfigFile: ${{ runner.temp }}/verified-feed/NuGet.config\n", "          RestoreConfigFile: nuget.config\n"),
     'the shard-feed accepts a head that is not a merge': in_job('shard-feed', '[ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] ||', 'true ||'),
-    'the artifact name is shared between runs': sub("          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}\n          path: ${{ runner.temp }}/verified-feed\n          retention-days: 1\n", "          name: shard-feed\n          path: ${{ runner.temp }}/verified-feed\n          retention-days: 1\n"),
+    'the artifact name is shared between runs': sub("          name: shard-feed-${{ github.run_id }}\n          overwrite: true\n          path: ${{ runner.temp }}/verified-feed\n          retention-days: 1\n", "          name: shard-feed\n          overwrite: true\n          path: ${{ runner.temp }}/verified-feed\n          retention-days: 1\n"),
+    'the upload name holds the attempt, so a single shard re-run finds no artifact': sub("          name: shard-feed-${{ github.run_id }}\n          overwrite: true\n", "          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}\n          overwrite: true\n"),
+    'the receive name holds the attempt, so a single shard re-run finds no artifact': in_job('shard-feed', "          name: shard-feed-${{ github.run_id }}\n", "          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}\n"),
+    'a second run of the feed fails on the existing artifact': sub("          overwrite: true\n", ""),
     # drift between the two shard jobs
     'the tokenless shard builds differently': in_job('shard-feed', '-m:2 -p:IncludeSourceRevisionInInformationalVersion=false', '-m:8 -p:IncludeSourceRevisionInInformationalVersion=false'),
     'the tokenless shard loses its hosted refusal': in_job('shard-feed', 'if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then', 'if false; then'),

@@ -77,6 +77,11 @@ def bash(script, env, cwd, timeout=60):
     return subprocess.run(['bash', '-c', script], env=full, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
+def down_steps(jobs):
+    return [s for job in jobs.values() for s in job['steps'] if str(s.get('uses', '')).startswith('actions/download-artifact@')
+            and str(s.get('with', {}).get('name', '')).startswith('shard-feed')]
+
+
 class Shape(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -134,11 +139,18 @@ class Shape(unittest.TestCase):
         self.assertEqual(checkout['with']['path'], 'candidate')
         self.assertEqual(checkout['with']['fetch-depth'], 2)
 
-    def test_the_artifact_is_named_per_run_attempt_kept_a_day_and_never_empty(self):
+    def test_the_artifact_is_named_per_run_not_per_attempt_so_a_single_shard_rerun_finds_it(self):
         up = [s for s in self.jobs['feed']['steps'] if str(s.get('uses', '')).startswith('actions/upload-artifact@')]
         self.assertEqual(len(up), 1)
-        name = 'shard-feed-${{ github.run_id }}-${{ github.run_attempt }}'
+        name = 'shard-feed-${{ github.run_id }}'
         self.assertEqual(up[0]['with']['name'], name)
+        # "Re-run failed jobs" re-runs one shard under a new attempt number while `feed` keeps its first attempt's artifact:
+        # a name holding the attempt makes that shard look for an artifact that does not exist.
+        self.assertNotIn('run_attempt', up[0]['with']['name'])
+        for s in down_steps(self.jobs):
+            self.assertNotIn('run_attempt', s['with']['name'])
+        # "Re-run all jobs" runs `feed` again under the same run id: the upload must replace, not fail on the existing name.
+        self.assertIs(up[0]['with'].get('overwrite'), True)
         self.assertEqual(up[0]['with']['if-no-files-found'], 'error')
         self.assertEqual(up[0]['with']['retention-days'], 1)
         down = [s for s in self.jobs['shard-feed']['steps'] if str(s.get('uses', '')).startswith('actions/download-artifact@')]

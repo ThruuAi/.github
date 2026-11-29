@@ -889,7 +889,10 @@ jobs:
       - name: Hand the verified feed to the tokenless shards
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}
+          # Named per run, not per attempt: "Re-run failed jobs" re-runs one shard without re-running this job, and the
+          # shard must still find the artifact. "Re-run all jobs" runs this job again, so the upload overwrites.
+          name: shard-feed-${{ github.run_id }}
+          overwrite: true
           path: ${{ runner.temp }}/verified-feed
           retention-days: 1
           if-no-files-found: error
@@ -1251,7 +1254,7 @@ jobs:
       - name: Receive the verified feed
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}
+          name: shard-feed-${{ github.run_id }}
           path: ${{ runner.temp }}/verified-feed
 
       - name: Take the feed scripts from the base commit
