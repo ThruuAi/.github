@@ -730,11 +730,13 @@ jobs:
             exit 1
           fi
 
+      # Depth 2: the merge commit and its first parent, the BASE tip (`HEAD^1`), so the caller's plan command can read a file
+      # from the base (`git show <base>:path`) and never from the head. Credentials are still not persisted.
       - name: Checkout (the pull request merged into its base)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 2
 
       # A typo in the mode must not leave the gate with no shard job to run: it is a red plan, by name.
       - name: Check the shard restore mode

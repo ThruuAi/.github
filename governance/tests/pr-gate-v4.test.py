@@ -323,6 +323,13 @@ class SelfHostedOnly(Shape):
         self.assertNotRegex(stripped, r'(?i)\b(ubuntu|macos|windows)-[0-9a-z.]+')
         self.assertNotIn('inputs.runner }}', code)
 
+    def test_the_plan_checkout_holds_the_base_commit_and_keeps_no_credentials(self):
+        # depth 2 = the merge commit plus its first parent (the base tip), so the caller's plan command can read a file from the base
+        checkout = [s for s in self.jobs['plan']['steps'] if str(s.get('uses', '')).startswith('actions/checkout@')]
+        self.assertEqual(len(checkout), 1)
+        self.assertEqual(checkout[0]['with']['fetch-depth'], 2)
+        self.assertIs(checkout[0]['with']['persist-credentials'], False)
+
     def test_every_job_routes_to_the_callers_runners(self):
         self.assertEqual(self.jobs['lane']['runs-on'], '${{ fromJSON(inputs.runner-heavy) }}')
         self.assertEqual(self.jobs['plan']['runs-on'], '${{ fromJSON(inputs.runner-light) }}')
