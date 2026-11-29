@@ -47,6 +47,8 @@ MUTANTS = {
     'verdict accepts a plan with no shards': sub('''case "${COUNT:-}" in ''|*[!0-9]*|0) problem "the $GATE gate has no shards (count='${COUNT:-}')" ;; esac''', 'true'),
     'verdict accepts shards on the dev gate': sub('[ "$PLAN" = skipped ] && [ "$SHARD" = skipped ] && [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] ||', 'true ||'),
     'plan accepts an empty matrix': sub('assert isinstance(matrix, list) and matrix, "the plan is empty"', 'assert isinstance(matrix, list)'),
+    'the plan checkout is depth 1 again (the base commit is missing)': sub("          persist-credentials: false\n          fetch-depth: 2\n\n      # A typo in the mode", "          persist-credentials: false\n          fetch-depth: 1\n\n      # A typo in the mode"),
+    'the plan checkout persists its credentials': sub("          persist-credentials: false\n          fetch-depth: 2\n\n      # A typo in the mode", "          persist-credentials: true\n          fetch-depth: 2\n\n      # A typo in the mode"),
     'plan accepts duplicate labels': sub('assert len(set(labels)) == len(labels), "duplicate shard labels"', 'pass'),
     'plan ignores a failing command': sub('bash -euo pipefail -c "$command" > "$RUNNER_TEMP/matrix.json"', 'bash -euo pipefail -c "$command" > "$RUNNER_TEMP/matrix.json" || true'),
     'plan runs without a command': sub('if [ -z "$command" ]; then', 'if false; then'),
