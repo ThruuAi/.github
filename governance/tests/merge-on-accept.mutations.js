@@ -22,7 +22,7 @@ const mutants = [
   ['lib', 'an edited ACCEPT counts', "if (accept.updated_at && accept.created_at && accept.updated_at !== accept.created_at)", 'if (false)'],
   ['lib', 'a head with another tree is carried', 'if (cHead.tree.sha !== cSha.tree.sha || parents.length', 'if (parents.length'],
   ['lib', 'a same-tree head on another parent is carried', '|| parents[0] !== sha)', ')'],
-  ['lib', 'a reader\'s verdict counts', 'if (await isWriter(x.c.user && x.c.user.login)) counted.push(x);', 'counted.push(x);'],
+  ['lib', 'a reader\'s verdict counts', 'if (await isWriter(x.c)) counted.push(x);', 'counted.push(x);'],
   ['lib', 'the recheck ignores a newer CHANGES', "if (!lv.last || lv.last.v.verdict !== 'ACCEPT' || lv.last.c.id !== verdict.acceptId) return", 'if (false) return'],
   ['lib', 'a promotion is squashed', "if (base === 'test' || base === 'main') return 'merge';", ''],
   ['lib', 'CHANGES after ACCEPT is ignored', "if (lastVerdict.v.verdict !== 'ACCEPT')", 'if (false)'],
@@ -51,6 +51,15 @@ const mutants = [
   ['wf', 'the merge job can comment', "      contents: read\n      issues: read\n      pull-requests: read", "      contents: read\n      issues: write\n      pull-requests: write"],
   ['wf', 'the report job gets more than pull-requests: write', "    permissions:\n      pull-requests: write\n", "    permissions:\n      pull-requests: write\n      contents: write\n"],
   ['wf', 'the result is not published on a refusal', "        id: result\n        if: always()", "        id: result\n        if: steps.merge.outputs.merged == 'true'"],
+  ['lib', 'a bot counts without performed_via_github_app', "if (slugs.length === 0 || typeof login !== 'string' || !via || typeof via.slug !== 'string') return false;", "if (slugs.length === 0 || typeof login !== 'string') return false; if (!via) return slugs.includes(login.slice(0, -5).toLowerCase());"],
+  ['lib', 'a listed slug on the comment passes another login', "return slugs.includes(slug) && login.toLowerCase() === `${slug}[bot]`;", "return slugs.includes(slug);"],
+  ['lib', 'an unlisted App bot counts', "return slugs.includes(slug) &&", "return true &&"],
+  ['lib', 'the /merge author check ignores trusted-apps', "if (!trustedApp(comment, policy) && !(await hasWrite(", "if (!(await hasWrite("],
+  ['lib', 'the ACCEPT author check ignores trusted-apps', "if (trustedApp(c, policy)) return true;", ""],
+  ['lib', 'the recheck drops trusted-apps', "verdict.reviewedSha, Number.MAX_SAFE_INTEGER, policy);", "verdict.reviewedSha, Number.MAX_SAFE_INTEGER);"],
+  ['lib', 'the judge drops trusted-apps for the ACCEPT', "sha, comment.id, policy);", "sha, comment.id);"],
+  ['wf', 'the trusted-apps input is not passed to the judge', "trustedApps: String(process.env.TRUSTED_APPS || '')", "trustedApps: String('')"],
+  ['wf', 'the trusted-apps list ignores commas', "split(/[\\n,]/)", "split('\\n')"],
 ];
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-on-accept-mut-'));

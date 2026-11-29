@@ -507,6 +507,82 @@ async function runJob(w, { cmd = command(H1), env = {}, keys = true } = {}) {
       && inline[1] === /const re = (\/.*\/gi);/.exec(fs.readFileSync(LIB, 'utf8'))[1]);
   }
 
+  // ------------------------------------------------------------ trusted-apps ------------------------------------------
+  // GitHub reports no permission for an App bot, so a caller names the Apps it trusts. A bot counts only when its
+  // login is `<slug>[bot]` AND the comment says performed_via_github_app.slug is that slug.
+  {
+    const AGENT = 'marvinamiranda-agent';
+    const REVIEWER = 'marvinamiranda-reviewer';
+    const bot = (slug, over = {}) => ({ user: { login: `${slug}[bot]`, type: 'Bot' }, performed_via_github_app: { slug }, ...over });
+    const trusted = { devMergeMethod: 'merge', staleGate: 'off', trustedApps: [AGENT, REVIEWER] };
+    const noList = { devMergeMethod: 'merge', staleGate: 'off' };
+    const acceptBy = (who) => ({ id: 10, body: `REVIEW ACCEPT ${H1}\nLooks right.`, created_at: '2026-11-26T01:00:00Z', updated_at: '2026-11-26T01:00:00Z', html_url: 'u10', ...who });
+
+    // /merge author
+    ok('trusted-apps: with no list a bot /merge is refused (today\'s behaviour)',
+      refused(await judge(world(), command(H1, bot(AGENT)), noList), /does not have write access/)
+      && refused(await judge(world(), command(H1, bot(AGENT)), { ...noList, trustedApps: [] }), /does not have write access/));
+    const v = await judge(world(), command(H1, bot(AGENT)), trusted);
+    ok('trusted-apps: a listed bot with matching performed_via_github_app may /merge', v.ok === true && v.commander === `${AGENT}[bot]`, JSON.stringify(v));
+    ok('trusted-apps: a listed bot WITHOUT performed_via_github_app is refused',
+      refused(await judge(world(), command(H1, { user: { login: `${AGENT}[bot]` } }), trusted), /does not have write access/));
+    ok('trusted-apps: a listed login via another App is refused',
+      refused(await judge(world(), command(H1, bot(AGENT, { performed_via_github_app: { slug: REVIEWER } })), { ...trusted, trustedApps: [AGENT] }), /does not have write access/)
+      && refused(await judge(world(), command(H1, bot(AGENT, { performed_via_github_app: { slug: 'evil-app' } })), trusted), /does not have write access/));
+    ok('trusted-apps: a listed App slug on the comment of a login that is not `<slug>[bot]` is refused',
+      refused(await judge(world(), command(H1, bot(AGENT, { user: { login: `${REVIEWER}[bot]` } })), trusted), /does not have write access/)
+      && refused(await judge(world(), command(H1, { user: { login: 'reader' }, performed_via_github_app: { slug: AGENT } }), trusted), /does not have write access/));
+    ok('trusted-apps: an unlisted bot is refused',
+      refused(await judge(world(), command(H1, bot('some-other-app')), trusted), /does not have write access/));
+    ok('trusted-apps: a human writer still passes with and without a list',
+      (await judge(world(), command(H1), trusted)).ok === true && (await judge(world(), command(H1), noList)).ok === true);
+    ok('trusted-apps: slugs match case-insensitively and a blank entry trusts nothing',
+      (await judge(world(), command(H1, bot(AGENT)), { ...noList, trustedApps: [AGENT.toUpperCase()] })).ok === true
+      && refused(await judge(world(), command(H1, bot(AGENT)), { ...noList, trustedApps: ['', '  '] }), /does not have write access/));
+
+    // REVIEW ACCEPT author
+    const withAccept = (who) => { const w = world(); w.comments = [acceptBy(who)]; return w; };
+    ok('trusted-apps: with no list a bot ACCEPT does not count',
+      refused(await judge(withAccept(bot(REVIEWER)), command(H1), noList), /by someone with write access/));
+    const va = await judge(withAccept(bot(REVIEWER)), command(H1), trusted);
+    ok('trusted-apps: a listed bot ACCEPT with matching performed_via_github_app counts', va.ok === true && va.reviewer === `${REVIEWER}[bot]`, JSON.stringify(va));
+    ok('trusted-apps: a listed bot ACCEPT WITHOUT performed_via_github_app does not count',
+      refused(await judge(withAccept({ user: { login: `${REVIEWER}[bot]` } }), command(H1), trusted), /by someone with write access/));
+    ok('trusted-apps: a listed login whose ACCEPT came via another App does not count',
+      refused(await judge(withAccept(bot(REVIEWER, { performed_via_github_app: { slug: AGENT } })), command(H1), { ...trusted, trustedApps: [REVIEWER] }), /by someone with write access/));
+    ok('trusted-apps: an unlisted bot ACCEPT does not count',
+      refused(await judge(withAccept(bot('some-other-app')), command(H1), trusted), /by someone with write access/));
+    ok('trusted-apps: a trusted bot ACCEPT keeps the other rules (edited, wrong sha)',
+      refused(await judge(withAccept(bot(REVIEWER, { updated_at: '2026-11-26T02:00:00Z' })), command(H1), trusted), /edited/)
+      && refused(await judge(withAccept(bot(REVIEWER, { body: `REVIEW ACCEPT ${H2}` })), command(H1), trusted), /No `REVIEW ACCEPT/));
+    {
+      const w = world(); w.comments.push({ id: 11, body: `REVIEW CHANGES ${H1}`, html_url: 'u11', ...bot(REVIEWER) });
+      ok('trusted-apps: a trusted bot REVIEW CHANGES counts as the latest verdict', refused(await judge(w, command(H1), trusted), /asks for changes/));
+      const w2 = world(); w2.comments.push({ id: 11, body: `REVIEW CHANGES ${H1}`, html_url: 'u11', ...bot(REVIEWER) });
+      ok('trusted-apps: an untrusted bot REVIEW CHANGES is ignored as before', (await judge(w2, command(H1), noList)).ok === true);
+    }
+
+    // whole job: the input reaches the judge and the recheck through the policy file
+    {
+      const w = world(); w.comments = [acceptBy(bot(REVIEWER))];
+      const r = await runJob(w, { cmd: command(H1, bot(AGENT)), env: { TRUSTED_APPS: `${AGENT}\n ${REVIEWER}` } });
+      ok('trusted-apps: the newline list of the workflow input lets a bot /merge and a bot ACCEPT through the whole job',
+        r.result && r.result.state === 'merged' && w.calls.some((c) => c.name === 'merge'), JSON.stringify(r.result));
+      const w2 = world(); w2.comments = [acceptBy(bot(REVIEWER))];
+      const r2 = await runJob(w2, { cmd: command(H1, bot(AGENT)), env: { TRUSTED_APPS: `${AGENT}, ${REVIEWER}` } });
+      ok('trusted-apps: a comma-separated list works too', r2.result && r2.result.state === 'merged', JSON.stringify(r2.result));
+      const w3 = world(); w3.comments = [acceptBy(bot(REVIEWER))];
+      const r3 = await runJob(w3, { cmd: command(H1, bot(AGENT)), env: { TRUSTED_APPS: '' } });
+      ok('trusted-apps: the empty input refuses the same bot in the whole job', r3.result && r3.result.state === 'refused' && !w3.calls.some((c) => c.name === 'merge'), JSON.stringify(r3.result));
+      const w4 = world(); w4.comments = [acceptBy(bot(REVIEWER))];
+      const r4 = await runJob(w4, { cmd: command(H1, bot(AGENT)), env: { TRUSTED_APPS: AGENT } });
+      ok('trusted-apps: only the listed App passes in the whole job (the reviewer bot ACCEPT is not trusted)', r4.result && r4.result.state === 'refused'
+        && /by someone with write access/.test(r4.result.reason), JSON.stringify(r4.result));
+    }
+    const input = ((doc.on || doc[true]).workflow_call.inputs['trusted-apps']) || {};
+    ok('trusted-apps: the workflow input exists, optional, default empty', input.default === '' && input.required === false && input.type === 'string');
+  }
+
   console.log(`\n${total - failed}/${total} passed`);
   process.exit(failed ? 1 : 0);
 })().catch((error) => { console.log(`not ok - the suite crashed: ${error && error.stack}`); process.exit(1); });
