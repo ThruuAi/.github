@@ -78,13 +78,13 @@ class Shape(unittest.TestCase):
         return found[0]
 
     def test_the_jobs_are_lane_plan_shard_and_the_verdict(self):
-        self.assertEqual(list(self.jobs), ['lane', 'plan', 'feed', 'shard', 'shard-feed', 'ci'])
+        self.assertEqual(list(self.jobs), ['lane', 'plan', 'feed', 'build', 'shard', 'shard-feed', 'shard-once', 'ci'])
 
     def test_the_verdict_is_named_ci_runs_always_and_needs_every_other_job(self):
         ci = self.jobs['ci']
         self.assertEqual(ci['name'], 'ci')
         self.assertEqual(ci['if'], '${{ always() }}')   # a skipped required check counts as passed
-        self.assertEqual(sorted(ci['needs']), ['feed', 'lane', 'plan', 'shard', 'shard-feed'])
+        self.assertEqual(sorted(ci['needs']), ['build', 'feed', 'lane', 'plan', 'shard', 'shard-feed', 'shard-once'])
 
     def test_no_other_job_is_named_ci(self):
         self.assertEqual([k for k, v in self.jobs.items() if v.get('name') == 'ci'], ['ci'])

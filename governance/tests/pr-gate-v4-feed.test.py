@@ -108,13 +108,13 @@ class Shape(unittest.TestCase):
         self.assertEqual(shard['if'], "${{ needs.plan.result == 'success' && inputs.shard-restore == 'token' }}")
         self.assertIn(TOKEN_NAME, str(self.step('shard', 'Restore')['env']))
 
-    def test_the_secret_is_named_by_three_steps_and_no_other(self):
+    def test_the_secret_is_named_by_four_steps_and_no_other(self):
         holders = {}
         for job, body in self.jobs.items():
             for s in body['steps']:
                 if TOKEN_NAME in json.dumps(s) or 'secrets.' in json.dumps(s):
                     holders.setdefault(job, []).append(s['name'])
-        self.assertEqual(holders, {'lane': ['Restore'], 'feed': [FEED_DOWNLOAD], 'shard': ['Restore']})
+        self.assertEqual(holders, {'lane': ['Restore'], 'feed': [FEED_DOWNLOAD], 'build': ['Restore'], 'shard': ['Restore']})
 
     def test_the_tokenless_shard_never_names_a_secret(self):
         body = job_text('shard-feed')
@@ -191,7 +191,7 @@ class Shape(unittest.TestCase):
         self.assertNotIn(TOKEN_NAME, json.dumps(step))
 
     def test_the_verdict_needs_every_job(self):
-        self.assertEqual(sorted(self.jobs['ci']['needs']), ['feed', 'lane', 'plan', 'shard', 'shard-feed'])
+        self.assertEqual(sorted(self.jobs['ci']['needs']), ['build', 'feed', 'lane', 'plan', 'shard', 'shard-feed', 'shard-once'])
         self.assertEqual(self.jobs['ci']['if'], '${{ always() }}')
 
 
@@ -215,7 +215,7 @@ class Scratch(unittest.TestCase):
 
 class Plan(Scratch):
     def check(self, mode, tools='infra/ci', download='dl.sh', rebind='rb.sh', data='release/x.json'):
-        return self.run_step('plan', MODE_CHECK, MODE=mode, TOOLS=tools, DOWNLOAD=download, REBIND=rebind, DATA=data)
+        return self.run_step('plan', MODE_CHECK, MODE=mode, BUILD='per-shard', TOOLS=tools, DOWNLOAD=download, REBIND=rebind, DATA=data)
 
     def test_token_and_a_complete_artifact_config_pass(self):
         self.assertEqual(self.check('token', tools='', download='', rebind='', data='').returncode, 0)

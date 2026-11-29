@@ -61,6 +61,29 @@
 #     fails when the two drift).
 # The verdict is green only when the job pair that the mode selects is green and the other pair was skipped.
 #
+# SHARD-BUILD (ThruuAi/omni237#7169, tier:senior). By default (`per-shard`, every existing caller) each shard restores and builds its
+# own test project: on a promotion that is the same compile, 5 to 9 minutes, once per shard. With `shard-build: once` the solution is
+# built ONE time, in the `build` job on `runner-heavy` (the machines that already hold the package token for the lane), and every
+# shard downloads that output and runs it:
+#   * `build` is the only new job that sees the token (its Restore step, like the lane's). It builds the plan's distinct test projects
+#     in Release, packs every `bin/Release` of the checkout (and the `obj` content roots the ASP.NET static-web-asset manifests name)
+#     into ONE archive, and uploads it as `test-output-<run_id>` with `overwrite: true` (named per run, not per attempt, so "Re-run
+#     failed jobs" on a single shard still finds it). It publishes the archive's SHA-256, its own workspace path and its NuGet folder
+#     as job outputs.
+#   * `shard-once` is the shard job with no secret in it (it does not mention `secrets.` anywhere). Like `shard-feed` it restores its
+#     test project from the verified feed (so the NuGet folder holds the packages the tests read), then it downloads the archive,
+#     checks it against the build job's digest, refuses an archive that is not exactly `bin/Release` and `obj` trees (no absolute or
+#     `..` path, no link that leaves them), unpacks it over the checkout, REWRITES the absolute paths the build baked into
+#     `MvcTestingAppManifest.json` and `*.staticwebassets.runtime.json` (the build's workspace and NuGet folder become this job's), fails
+#     if any content root they name is missing, and runs `dotnet test <the built dll> --filter ...` with nothing rebuilt.
+#   * Why the rewrite: the build output is not relocatable. `WebApplicationFactory` takes the host's content root from
+#     `MvcTestingAppManifest.json` and a Development host maps static web assets from `*.staticwebassets.runtime.json`; both hold
+#     ABSOLUTE paths of the build job's workspace and NuGet folder, which differ on every runner. Without the rewrite, and the check that
+#     follows it, a shard on another runner would throw DirectoryNotFoundException at the first host. Anything else that bakes a path
+#     into code (`[CallerFilePath]`) is the caller's to remove: it fails there, and only there.
+#   * `once` needs `shard-restore: artifact` (the plan fails otherwise): that is what keeps the package token out of every shard.
+#   * The verdict is green only when the job set the two modes select is green and every job of the other set was skipped.
+#
 # SECURITY. Read-only token. The package-feed secret reaches the RESTORE steps only, so the build and the tests of the
 # pull request's own code run without it. Callers pin this file by commit SHA.
 name: dotnet-pr-v4
@@ -273,6 +296,15 @@ on:
         type: string
         required: false
         default: ""
+      shard-build:
+        description: >-
+          Where a shard gets its compiled test output. `per-shard` (the default, every existing caller): each shard builds its own test
+          project. `once`: the `build` job builds the plan's test projects ONE time on `runner-heavy`, uploads the output as
+          `test-output-<run_id>`, and each shard downloads, verifies and runs it with nothing rebuilt. `once` needs `shard-restore:
+          artifact` (and its feed inputs), so no shard holds the package token. Any other value fails `plan`.
+        type: string
+        required: false
+        default: per-shard
     secrets:
       GH_PACKAGES_TOKEN:
         description: Read-only token for the private package feed (read:packages).
@@ -721,6 +753,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
+      projects: ${{ steps.plan.outputs.projects }}
     steps:
       # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
       - name: Refuse a GitHub-hosted runner
@@ -742,6 +775,7 @@ jobs:
       - name: Check the shard restore mode
         env:
           MODE: ${{ inputs.shard-restore }}
+          BUILD: ${{ inputs.shard-build }}
           TOOLS: ${{ inputs.feed-tools-path }}
           DOWNLOAD: ${{ inputs.feed-download-script }}
           REBIND: ${{ inputs.feed-rebind-script }}
@@ -754,6 +788,15 @@ jobs:
               [ -n "$TOOLS" ] && [ -n "$DOWNLOAD" ] && [ -n "$REBIND" ] || { echo "::error::shard-restore is 'artifact' and feed-tools-path, feed-download-script or feed-rebind-script is empty"; exit 1; }
               ;;
             *) echo "::error::shard-restore is '$MODE': it must be 'token' or 'artifact'"; exit 1 ;;
+          esac
+          # `once` has the shards run a build the `build` job made, so they restore no private package with the token: the verified
+          # feed is what gives them the packages the tests read. A caller that asks for `once` and keeps the token shards is a mistake.
+          case "$BUILD" in
+            per-shard) ;;
+            once)
+              [ "$MODE" = artifact ] || { echo "::error::shard-build is 'once' and shard-restore is '$MODE': once needs shard-restore 'artifact', so no shard holds the package token"; exit 1; }
+              ;;
+            *) echo "::error::shard-build is '$BUILD': it must be 'per-shard' or 'once'"; exit 1 ;;
           esac
 
       - name: Shard matrix
@@ -803,6 +846,9 @@ jobs:
           PY
           echo "matrix=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           echo "count=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+          # The distinct test projects, in plan order, one line: what `shard-build: once` builds. Only read by the `build` job, which checks each one.
+          projects="$(python3 -c 'import json,sys; seen=[]; [seen.append(m["project"]) for m in json.load(open(sys.argv[1])) if m["project"] not in seen]; print(" ".join(seen))' "$RUNNER_TEMP/matrix.json")"
+          echo "projects=$projects" >> "$GITHUB_OUTPUT"
 
   # The package-authorised half of `shard-restore: artifact`: the only job of the shard path that holds the package token.
   # It runs NO code of the pull request. Its scripts come from the base commit (`HEAD^1` of the merge checkout), the
@@ -897,6 +943,270 @@ jobs:
           overwrite: true
           path: ${{ runner.temp }}/verified-feed
           retention-days: 1
+          if-no-files-found: error
+
+  # `shard-build: once`: the one build. It runs on `runner-heavy`, the machines the lane already trusts with the package token, builds the
+  # plan's distinct test projects in Release and hands the output to `shard-once`. The token is in the Restore step and nowhere else.
+  build:
+    name: build
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.shard-build == 'once' }}
+    runs-on: ${{ fromJSON(inputs.runner-heavy) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      workspace: ${{ steps.pack.outputs.workspace }}
+      workspace-real: ${{ steps.pack.outputs.workspace-real }}
+      nuget: ${{ steps.pack.outputs.nuget }}
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+      MSBUILDDISABLENODEREUSE: "1"
+    steps:
+      # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
+      - name: Refuse a GitHub-hosted runner
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
+            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+            exit 1
+          fi
+
+      # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
+      - name: Use job-owned NuGet locations
+        if: inputs.job-private-nuget
+        run: |
+          printf 'NUGET_PACKAGES=%s/nuget-packages\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'NUGET_HTTP_CACHE_PATH=%s/nuget-http-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Fail unless the NuGet locations are job-owned
+        if: inputs.job-private-nuget
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "FAIL RUNNER_TEMP is unset or empty" >&2
+            exit 1
+          fi
+          for name in NUGET_PACKAGES NUGET_HTTP_CACHE_PATH; do
+            value="${!name:-}"
+            echo "$name=${value:-<unset>}"
+            case "$value" in
+              *..*) echo "FAIL $name contains '..'" >&2; exit 1 ;;
+              "$RUNNER_TEMP"/?*) ;;
+              *) echo "FAIL $name is '${value:-<unset>}', not a folder under RUNNER_TEMP ($RUNNER_TEMP): this job would read the runner account's NuGet state" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Checkout (the pull request merged into its base)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # `global-json-sdk` (first, BEFORE the static checks start, so the download has the runner to itself: with the
+      # background checks running beside it the same install took 24 s instead of 12): the SDK global.json names, installed on its own under $RUNNER_TEMP/dotnet (setup-dotnet
+      # adds it to PATH and sets DOTNET_ROOT, and the `dotnet` host only sees the SDKs beside it, so this is the one
+      # SDK every later step resolves). The path is the same on every runner, like the NuGet folder above.
+      - name: Pinned .NET SDK (the version global.json names, same install path on every runner)
+        if: inputs.incremental && inputs.global-json-sdk
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+
+      # Without `global-json-sdk` the runner image carries the SDK (global.json says latestPatch of 10.0.101 and the
+      # image ships a newer 10.0.x; a roll of the image changes the patch). Fail closed if the image has none. With it,
+      # the version must be exactly the one global.json names.
+      - name: .NET SDK from the image (must satisfy global.json)
+        if: inputs.incremental
+        id: sdk
+        env:
+          PINNED: ${{ inputs.global-json-sdk }}
+        run: |
+          set -euo pipefail
+          v="$(dotnet --version)"      # resolves global.json; fails when no installed SDK satisfies it
+          if [ "$PINNED" = "true" ]; then
+            want="$(python3 -c 'import json; print(json.load(open("global.json"))["sdk"]["version"])')"
+            if [ "$v" != "$want" ]; then
+              echo "FAIL global-json-sdk: dotnet resolves $v but global.json names $want" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "SDK $v"
+
+      - name: Setup .NET (SDK from global.json, NuGet cache)
+        if: ${{ !inputs.incremental }}
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+      - name: NuGet packages (restore from the dev cache)
+        if: inputs.incremental
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          # The folder the compiled-output cache below was built against (see JOB-PRIVATE NUGET FOLDERS).
+          path: ${{ inputs.job-private-nuget && format('{0}/nuget-packages', runner.temp) || '~/.nuget/packages' }}
+          key: nuget-${{ runner.os }}-${{ hashFiles(inputs.cache-dependency-path) }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      # Compiled output of the dev tip (saved by the repository's dev push, never by a pull request:
+      # a cache written under a PR ref is invisible to every other PR). Prefix match picks the newest.
+      - name: Compiled output (restore obj/ from dev)
+        id: obj
+        if: inputs.incremental
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            src/**/obj
+            .ci-cache
+          key: obj-v1-${{ runner.os }}${{ runner.arch != 'X64' && format('-{0}', runner.arch) || '' }}-${{ steps.sdk.outputs.version }}-${{ github.sha }}
+          restore-keys: obj-v1-${{ runner.os }}${{ runner.arch != 'X64' && format('-{0}', runner.arch) || '' }}-${{ steps.sdk.outputs.version }}-
+
+      # Fail closed. The BASE's copy runs (the head must not choose how its own times are normalised).
+      # A missing copy at the base (the first adoption) or a missing cache leaves every file stamped
+      # "now", which rebuilds everything: slow, never wrong. A script that FAILS is a red job: it stamps
+      # old before it stamps new, and a half-done run would hide a changed file behind a stale output.
+      - name: Normalise file times against the cached tree
+        if: inputs.incremental
+        run: |
+          set -euo pipefail
+          if [ ! -s .ci-cache/tree-manifest.txt ]; then
+            echo "::warning::no compiled-output cache from the base branch; this is a cold build"
+            exit 0
+          fi
+          if ! git cat-file -e 'HEAD^1:.github/ci/normalise-mtimes.sh' 2>/dev/null; then
+            echo "::warning::normalise-mtimes.sh is not present at the base; this is a cold build"
+            exit 0
+          fi
+          git show 'HEAD^1:.github/ci/normalise-mtimes.sh' > "$RUNNER_TEMP/normalise-mtimes.sh"
+          bash "$RUNNER_TEMP/normalise-mtimes.sh" .ci-cache/tree-manifest.txt
+      # The projects come from the plan, which ran the head's command: each must be a plain path to a project file before it is a restore target.
+      - name: Check the projects to build
+        env:
+          PROJECTS: ${{ needs.plan.outputs.projects }}
+          INCREMENTAL: ${{ inputs.incremental }}
+        run: |
+          set -euo pipefail
+          [ "$INCREMENTAL" = "true" ] || exit 0
+          [ -n "$PROJECTS" ] || { echo "::error::FAIL build: the plan named no project to build"; exit 1; }
+          for p in $PROJECTS; do
+            [[ $p =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*\.(cs|fs|vb)proj$ ]] && [ "${#p}" -le 200 ] || { echo "::error::FAIL build: '$p' is not a plain path to a project file"; exit 1; }
+            case "/$p/" in */../*|*//*|*/./*) echo "::error::FAIL build: '$p' has an empty, '.' or '..' segment"; exit 1 ;; esac
+            [ -f "$p" ] && [ ! -L "$p" ] || { echo "::error::FAIL build: $p is not a file in the checkout"; exit 1; }
+          done
+
+      # The ONLY step of this job that sees the package token.
+      - name: Restore
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+          SOLUTION: ${{ inputs.solution }}
+          MSBUILD_ARGS: ${{ inputs.msbuild-args }}
+          INCREMENTAL: ${{ inputs.incremental }}
+          PROJECTS: ${{ needs.plan.outputs.projects }}
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$MSBUILD_ARGS"
+          targets=("$SOLUTION"); [ "$INCREMENTAL" = "true" ] && read -r -a targets <<< "$PROJECTS"
+          for t in "${targets[@]}"; do dotnet restore "$t" --nologo -v q "${extra[@]}"; done
+
+      # The same flags as the lane's and the shards' build, so the restored compiled output is reused the same way.
+      - name: Build (Release)
+        env:
+          SOLUTION: ${{ inputs.solution }}
+          MSBUILD_ARGS: ${{ inputs.msbuild-args }}
+          INCREMENTAL: ${{ inputs.incremental }}
+          PROJECTS: ${{ needs.plan.outputs.projects }}
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$MSBUILD_ARGS"
+          flags=(); targets=("$SOLUTION")
+          if [ "$INCREMENTAL" = "true" ]; then
+            flags=(-m:2 -p:IncludeSourceRevisionInInformationalVersion=false -p:EnableSourceLink=false
+                   -p:EmbedUntrackedSources=false -p:CreateHardLinksForCopyLocalIfPossible=true)
+            read -r -a targets <<< "$PROJECTS"
+          fi
+          for t in "${targets[@]}"; do
+            dotnet build "$t" -c Release --no-restore --nologo -v q -p:EnforceCodeStyleInBuild=false "${flags[@]}" "${extra[@]}"
+          done
+
+      # The archive: every `bin/Release` of the checkout, and the `obj` content roots the static-web-asset manifests name (a Development
+      # host maps them by absolute path). GNU and BSD tar both keep hard links, so the copy-local files the build hard-linked are stored once.
+      - name: Pack the test output
+        id: pack
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/test-output"; rm -rf "$out"; mkdir -p "$out"
+          cd "$GITHUB_WORKSPACE"
+          python3 - "$out" <<'PY'
+          import gzip, hashlib, json, os, platform, shutil, subprocess, sys
+          out = sys.argv[1]
+          ws = os.environ["GITHUB_WORKSPACE"].rstrip("/")
+          ws_real = os.path.realpath(ws)
+          nuget = (os.environ.get("NUGET_PACKAGES") or os.path.expanduser("~/.nuget/packages")).rstrip("/")
+          os.chdir(ws)
+          bins = []
+          for root, names, _ in os.walk("."):
+              names[:] = sorted(n for n in names if n != ".git")
+              rel = os.path.normpath(root)
+              if os.path.basename(rel) == "Release" and os.path.basename(os.path.dirname(rel)) == "bin":
+                  bins.append(rel)
+                  names[:] = []
+          assert bins, "FAIL pack: the build left no bin/Release directory"
+          def roots_of(path):
+              data = json.load(open(path))
+              if os.path.basename(path) == "MvcTestingAppManifest.json":
+                  return [v for v in data.values() if isinstance(v, str)]
+              return [v for v in data.get("ContentRoots", []) if isinstance(v, str)]
+          extra = set()
+          for b in bins:
+              for dirpath, _, files in os.walk(b):
+                  for f in files:
+                      if f == "MvcTestingAppManifest.json" or f.endswith(".staticwebassets.runtime.json"):
+                          for root in roots_of(os.path.join(dirpath, f)):
+                              for base in dict.fromkeys((ws, ws_real)):
+                                  if root == base or root.startswith(base + "/"):
+                                      rel = os.path.normpath(os.path.relpath(root, base))
+                                      if "obj" in rel.split("/") and not rel.startswith("..") and os.path.isdir(rel):
+                                          extra.add(rel)
+          paths = sorted(set(bins) | extra)
+          paths = [p for p in paths if not any(p != q and p.startswith(q + "/") for q in paths)]
+          listing = os.path.join(out, "paths.txt")
+          with open(listing, "w") as handle:
+              handle.write("\n".join(paths) + "\n")
+          archive = os.path.join(out, "testbin.tar.gz")
+          tar = subprocess.Popen(["tar", "-cf", "-", "-T", listing], stdout=subprocess.PIPE, env={**os.environ, "COPYFILE_DISABLE": "1"})
+          with gzip.open(archive, "wb", compresslevel=1) as gz:
+              shutil.copyfileobj(tar.stdout, gz, 1 << 20)
+          assert tar.wait() == 0, "FAIL pack: tar failed"
+          digest = hashlib.sha256()
+          with open(archive, "rb") as handle:
+              for block in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(block)
+          info = {"workspace": ws, "workspace_real": ws_real, "nuget": nuget, "arch": platform.machine(), "paths": paths,
+                  "sha256": digest.hexdigest(), "bytes": os.path.getsize(archive)}
+          json.dump(info, open(os.path.join(out, "build-info.json"), "w"), indent=1)
+          os.remove(listing)
+          print(f"packed {len(bins)} bin/Release and {len(extra)} obj content root(s), {info['bytes']} bytes, sha256 {info['sha256']}, built on {info['arch']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+              handle.write(f"sha256={info['sha256']}\nworkspace={ws}\nworkspace-real={ws_real}\nnuget={nuget}\n")
+          PY
+
+      # Named per run, not per attempt: "Re-run failed jobs" re-runs one shard under a new attempt number while `build` keeps its first
+      # attempt's artifact, and the shard must still find it. "Re-run all jobs" runs this job again, so the upload overwrites.
+      - name: Hand the test output to the shards
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-output-${{ github.run_id }}
+          overwrite: true
+          path: ${{ runner.temp }}/test-output
+          compression-level: 0
+          retention-days: 2
           if-no-files-found: error
 
   # The test shards of the test and uat gates: one job per matrix entry, each restoring the lane's caches, building only
@@ -1112,10 +1422,11 @@ jobs:
 
   # The `shard-restore: artifact` job: `shard` without the package secret (it does not mention `secrets.` at all), restoring from the
   # directory `feed` verified. Every step but the restore is the shard's, and governance/tests/pr-gate-v4-feed.test.py keeps it so.
+  # It runs with `shard-build: per-shard` only; with `once` the `shard-once` job below takes its place.
   shard-feed:
     name: ${{ matrix.shard.label }}
     needs: [plan, feed]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.feed.result == 'success' && inputs.shard-restore == 'artifact' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.feed.result == 'success' && inputs.shard-restore == 'artifact' && inputs.shard-build == 'per-shard' }}
     runs-on: ${{ fromJSON(matrix.shard.runner) }}
     timeout-minutes: ${{ inputs.shard-timeout-minutes }}
     permissions:
@@ -1356,10 +1667,304 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The `shard-build: once` shard: no secret in it (it does not mention `secrets.` at all), nothing compiled in it. It restores its test
+  # project from the feed `feed` verified (the NuGet folder must hold the packages the tests read and the static-web-asset manifests name),
+  # unpacks the one build, makes the build's absolute paths this job's, and runs the built test assembly.
+  shard-once:
+    name: ${{ matrix.shard.label }}
+    needs: [plan, feed, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.feed.result == 'success' && needs.build.result == 'success' && inputs.shard-build == 'once' }}
+    runs-on: ${{ fromJSON(matrix.shard.runner) }}
+    timeout-minutes: ${{ inputs.shard-timeout-minutes }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The placeholder only keeps the expression valid when the plan was skipped (the dev gate); `if` then skips the job.
+        shard: ${{ fromJSON(needs.plan.outputs.matrix || '[{"label":"none","project":"","filter":"","runner":"[]"}]') }}
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+      MSBUILDDISABLENODEREUSE: "1"
+    steps:
+      # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
+      - name: Refuse a GitHub-hosted runner
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
+            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+            exit 1
+          fi
+
+      # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
+      - name: Use job-owned NuGet locations
+        if: inputs.job-private-nuget
+        run: |
+          printf 'NUGET_PACKAGES=%s/nuget-packages\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'NUGET_HTTP_CACHE_PATH=%s/nuget-http-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Fail unless the NuGet locations are job-owned
+        if: inputs.job-private-nuget
+        run: |
+          set -euo pipefail
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "FAIL RUNNER_TEMP is unset or empty" >&2
+            exit 1
+          fi
+          for name in NUGET_PACKAGES NUGET_HTTP_CACHE_PATH; do
+            value="${!name:-}"
+            echo "$name=${value:-<unset>}"
+            case "$value" in
+              *..*) echo "FAIL $name contains '..'" >&2; exit 1 ;;
+              "$RUNNER_TEMP"/?*) ;;
+              *) echo "FAIL $name is '${value:-<unset>}', not a folder under RUNNER_TEMP ($RUNNER_TEMP): this job would read the runner account's NuGet state" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Checkout (the pull request merged into its base)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # `global-json-sdk` (first, BEFORE the static checks start, so the download has the runner to itself: with the
+      # background checks running beside it the same install took 24 s instead of 12): the SDK global.json names, installed on its own under $RUNNER_TEMP/dotnet (setup-dotnet
+      # adds it to PATH and sets DOTNET_ROOT, and the `dotnet` host only sees the SDKs beside it, so this is the one
+      # SDK every later step resolves). The path is the same on every runner, like the NuGet folder above.
+      - name: Pinned .NET SDK (the version global.json names, same install path on every runner)
+        if: inputs.incremental && inputs.global-json-sdk
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+
+      # Without `global-json-sdk` the runner image carries the SDK (global.json says latestPatch of 10.0.101 and the
+      # image ships a newer 10.0.x; a roll of the image changes the patch). Fail closed if the image has none. With it,
+      # the version must be exactly the one global.json names.
+      - name: .NET SDK from the image (must satisfy global.json)
+        if: inputs.incremental
+        id: sdk
+        env:
+          PINNED: ${{ inputs.global-json-sdk }}
+        run: |
+          set -euo pipefail
+          v="$(dotnet --version)"      # resolves global.json; fails when no installed SDK satisfies it
+          if [ "$PINNED" = "true" ]; then
+            want="$(python3 -c 'import json; print(json.load(open("global.json"))["sdk"]["version"])')"
+            if [ "$v" != "$want" ]; then
+              echo "FAIL global-json-sdk: dotnet resolves $v but global.json names $want" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "SDK $v"
+
+      - name: Setup .NET (SDK from global.json, NuGet cache)
+        if: ${{ !inputs.incremental }}
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+      - name: NuGet packages (restore from the dev cache)
+        if: inputs.incremental
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          # The folder the compiled-output cache below was built against (see JOB-PRIVATE NUGET FOLDERS).
+          path: ${{ inputs.job-private-nuget && format('{0}/nuget-packages', runner.temp) || '~/.nuget/packages' }}
+          key: nuget-${{ runner.os }}-${{ hashFiles(inputs.cache-dependency-path) }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      # Same checkout as above, so the base commit (`HEAD^1`) is here: the verifier is the base's, never the pull request's.
+      - name: Receive the verified feed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: shard-feed-${{ github.run_id }}
+          path: ${{ runner.temp }}/verified-feed
+
+      - name: Take the feed scripts from the base commit
+        env:
+          TOOLS: ${{ inputs.feed-tools-path }}
+          REBIND: ${{ inputs.feed-rebind-script }}
+        run: |
+          set -euo pipefail
+          ok='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+          for p in "$TOOLS" "$REBIND"; do
+            [ -n "$p" ] && [ "${#p}" -le 200 ] && [[ $p =~ $ok ]] || { echo "::error::FAIL shard-once: '$p' is not a plain repository-relative path" >&2; exit 1; }
+            case "/$p/" in */../*|*//*|*/./*) echo "::error::FAIL shard-once: '$p' has an empty, '.' or '..' segment" >&2; exit 1 ;; esac
+          done
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] || { echo "::error::FAIL shard-once: HEAD is not a merge of a pull request into its base" >&2; exit 1; }
+          rm -rf "$RUNNER_TEMP/feed-tools"; mkdir -p "$RUNNER_TEMP/feed-tools"
+          git archive 'HEAD^1' -- "$TOOLS" | tar -x -C "$RUNNER_TEMP/feed-tools"
+          [ -f "$RUNNER_TEMP/feed-tools/$TOOLS/$REBIND" ] && [ ! -L "$RUNNER_TEMP/feed-tools/$TOOLS/$REBIND" ] || { echo "::error::FAIL shard-once: $TOOLS/$REBIND is not a file at the base commit" >&2; exit 1; }
+
+      # The artifact crossed a job boundary, so nothing about it is assumed: the base's script re-verifies it and writes the one
+      # NuGet.config the restore may read.
+      - name: Bind the restore to the verified feed
+        env:
+          TOOLS: ${{ inputs.feed-tools-path }}
+          REBIND: ${{ inputs.feed-rebind-script }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/feed-tools"
+          bash "$RUNNER_TEMP/feed-tools/$TOOLS/$REBIND" "$RUNNER_TEMP/verified-feed"
+          [ -f "$RUNNER_TEMP/verified-feed/NuGet.config" ] && [ ! -L "$RUNNER_TEMP/verified-feed/NuGet.config" ] || { echo "::error::FAIL shard-once: the rebind script wrote no NuGet.config" >&2; exit 1; }
+
+      # No package secret exists in this job. RestoreConfigFile makes NuGet read that one file and not the tree's nuget.config,
+      # whose private feeds need the token. Only the shard's own test project is restored and built.
+      - name: Restore (verified feed only)
+        env:
+          RestoreConfigFile: ${{ runner.temp }}/verified-feed/NuGet.config
+          SOLUTION: ${{ inputs.solution }}
+          MSBUILD_ARGS: ${{ inputs.msbuild-args }}
+          INCREMENTAL: ${{ inputs.incremental }}
+          PROJECT: ${{ matrix.shard.project }}
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$MSBUILD_ARGS"
+          target="$SOLUTION"; [ "$INCREMENTAL" = "true" ] && target="$PROJECT"
+          dotnet restore "$target" --nologo -v q "${extra[@]}"
+
+      - name: Receive the test output
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-output-${{ github.run_id }}
+          path: ${{ runner.temp }}/test-output
+
+      # The archive crossed a job boundary: its digest is the build job's, it may hold bin/Release and obj trees only, and the paths the
+      # build baked into the host manifests become this job's. A content root the manifests name that is not here is a red step by name.
+      - name: Unpack the test output
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          BUILD_WS: ${{ needs.build.outputs.workspace }}
+          BUILD_WS_REAL: ${{ needs.build.outputs.workspace-real }}
+          BUILD_NUGET: ${{ needs.build.outputs.nuget }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import hashlib, json, os, platform, re, sys, tarfile
+          def fail(message):
+              print(f"::error::FAIL unpack: {message}")
+              sys.exit(1)
+          src = os.path.join(os.environ["RUNNER_TEMP"], "test-output")
+          archive = os.path.join(src, "testbin.tar.gz")
+          want = os.environ.get("SHA256", "")
+          if not re.fullmatch(r"[0-9a-f]{64}", want):
+              fail(f"the build job published no SHA-256 ({want!r})")
+          if not os.path.isfile(archive) or os.path.islink(archive):
+              fail("testbin.tar.gz is not a regular file in the downloaded artifact")
+          digest = hashlib.sha256()
+          with open(archive, "rb") as handle:
+              for block in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(block)
+          if digest.hexdigest() != want:
+              fail(f"the archive's SHA-256 is {digest.hexdigest()}, the build job published {want}")
+          ws = os.environ["GITHUB_WORKSPACE"].rstrip("/")
+          nuget = (os.environ.get("NUGET_PACKAGES") or os.path.expanduser("~/.nuget/packages")).rstrip("/")
+          allowed = re.compile(r"^(?:[^/\0]+/)*(?:bin/Release|obj)(?:/|$)")
+          def plain(name):
+              parts = name.rstrip("/").split("/")
+              return bool(name) and not name.startswith("/") and "\\" not in name and not {"", ".", ".."} & set(parts)
+          with tarfile.open(archive, "r:gz") as tar:
+              members = tar.getmembers()
+              if not members:
+                  fail("the archive is empty")
+              for m in members:
+                  if not (m.isfile() or m.isdir() or m.islnk()):
+                      fail(f"{m.name!r} is not a plain file, directory or hard link")
+                  if not plain(m.name) or not allowed.match(m.name) or m.name.split("/")[0] == ".git":
+                      fail(f"{m.name!r} is not under a bin/Release or obj directory of the checkout")
+                  if m.islnk() and not (plain(m.linkname) and allowed.match(m.linkname)):
+                      fail(f"{m.name!r} is a hard link to {m.linkname!r}, which is not under a bin/Release or obj directory")
+              tar.extractall(ws, members=members, filter="data")
+          print(f"unpacked {len(members)} entries over the checkout")
+          # The build's absolute paths, longest first, become this job's.
+          pairs = [(old.rstrip("/"), new) for old, new in [(os.environ["BUILD_NUGET"], nuget), (os.environ["BUILD_WS"], ws), (os.environ["BUILD_WS_REAL"], ws)] if old.rstrip("/")]
+          pairs = sorted(dict.fromkeys(pairs), key=lambda pair: -len(pair[0]))
+          def move(value):
+              for old, new in pairs:
+                  if value == old or value.startswith(old + "/"):
+                      return new + value[len(old):]
+              return value
+          roots, changed = [], 0
+          bins = sorted({found.group(1) for found in (re.match(r"^(.*?bin/Release)(?:/|$)", m.name) for m in members) if found})
+          for b in bins:
+              for dirpath, _, files in os.walk(os.path.join(ws, b)):
+                  for f in files:
+                      path = os.path.join(dirpath, f)
+                      if f == "MvcTestingAppManifest.json":
+                          data = json.load(open(path))
+                          moved = {k: move(v) if isinstance(v, str) else v for k, v in data.items()}
+                          roots += [v for v in moved.values() if isinstance(v, str)]
+                      elif f.endswith(".staticwebassets.runtime.json"):
+                          data = json.load(open(path))
+                          moved = dict(data)
+                          moved["ContentRoots"] = [move(v) if isinstance(v, str) else v for v in data.get("ContentRoots", [])]
+                          roots += [v for v in moved["ContentRoots"] if isinstance(v, str)]
+                      else:
+                          continue
+                      if moved != data:
+                          changed += 1
+                          with open(path, "w") as handle:
+                              json.dump(moved, handle)
+          missing = sorted({r for r in roots if not os.path.isdir(r)})
+          print(f"rewrote {changed} manifest(s); {len(set(roots))} content root(s) named")
+          if missing:
+              fail("the manifests name content roots that do not exist here, so a host would throw DirectoryNotFoundException:\n  " + "\n  ".join(missing))
+          info = json.load(open(os.path.join(src, "build-info.json")))
+          if info.get("arch") != platform.machine():
+              print(f"::notice::the test output was built on {info.get('arch')} and runs on {platform.machine()}")
+          PY
+
+      # A filter that selects nothing must not pass: the TRX has to report at least one test. The built assembly is run directly: a
+      # project run with --no-build needs the build's obj/ (without it `dotnet test` exits 0 and runs nothing, measured), and the assembly
+      # is what the build job built.
+      - name: Test (${{ matrix.shard.label }})
+        id: test
+        env:
+          LABEL: ${{ matrix.shard.label }}
+          PROJECT: ${{ matrix.shard.project }}
+          FILTER: ${{ matrix.shard.filter }}
+          HANG: ${{ inputs.hang-timeout }}
+        run: |
+          set -euo pipefail
+          safe="${LABEL//[^A-Za-z0-9._-]/_}"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/trx"
+          mkdir -p "$out"
+          name="$(basename "$PROJECT")"; name="${name%.*}"
+          shopt -s nullglob
+          built=("$(dirname "$PROJECT")"/bin/Release/*/"$name.dll")
+          [ "${#built[@]}" -eq 1 ] && [ -f "${built[0]}" ] || { echo "::error::FAIL shard-once: $(dirname "$PROJECT")/bin/Release/<framework>/$name.dll is not exactly one file (found ${#built[@]}); the build job did not produce this shard's project"; exit 1; }
+          args=()
+          [ -n "$FILTER" ] && args+=(--filter "$FILTER")
+          dotnet test "${built[0]}" --nologo "${args[@]}" \
+            --blame-hang --blame-hang-timeout "$HANG" --blame-hang-dump-type mini \
+            --logger "trx;LogFileName=$safe.trx" --logger "console;verbosity=normal" \
+            --results-directory "$out"
+          total="$(grep -o '<Counters total="[0-9]*"' "$out/$safe.trx" | head -n1 | grep -o '[0-9]*' || echo 0)"
+          echo "Shard $LABEL ran $total test(s)."
+          if [ "${total:-0}" -eq 0 ]; then
+            echo "::error::Shard $LABEL selected no tests (project $PROJECT, filter '$FILTER')."
+            exit 1
+          fi
+
+      - name: Upload test results (failure only)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trx-${{ steps.test.outputs.safe || 'shard' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trx/**
+          if-no-files-found: ignore
+          retention-days: 7
+
   # THE CHECK a ruleset requires (`<caller job> / ci`). It runs always: a required check that is skipped counts as passed.
   ci:
     name: ci
-    needs: [lane, plan, feed, shard, shard-feed]
+    needs: [lane, plan, feed, build, shard, shard-feed, shard-once]
     if: ${{ always() }}
     runs-on: ${{ fromJSON(inputs.runner-light) }}
     timeout-minutes: 5
@@ -1383,32 +1988,49 @@ jobs:
           MODE: ${{ inputs.shard-restore }}
           FEED: ${{ needs.feed.result }}
           SHARD_FEED: ${{ needs.shard-feed.result }}
+          BUILD_MODE: ${{ inputs.shard-build }}
+          BUILD: ${{ needs.build.result }}
+          SHARD_ONCE: ${{ needs.shard-once.result }}
           COUNT: ${{ needs.plan.outputs.count }}
         run: |
           set -uo pipefail
           MODE="${MODE:-token}"; FEED="${FEED:-skipped}"; SHARD_FEED="${SHARD_FEED:-skipped}"
-          echo "gate=$GATE mode=$MODE lane=$LANE plan=$PLAN feed=$FEED shards=$SHARD shards-feed=$SHARD_FEED count=${COUNT:-none}"
+          BUILD_MODE="${BUILD_MODE:-per-shard}"; BUILD="${BUILD:-skipped}"; SHARD_ONCE="${SHARD_ONCE:-skipped}"
+          echo "gate=$GATE mode=$MODE build-mode=$BUILD_MODE lane=$LANE plan=$PLAN feed=$FEED build=$BUILD shards=$SHARD shards-feed=$SHARD_FEED shards-once=$SHARD_ONCE count=${COUNT:-none}"
           bad=0
           problem() { echo "::error::$1"; bad=1; }
           [ "$LANE" = success ] || problem "the lane did not succeed ($LANE)"
           if [ "$GATE" = dev ]; then
             # The dev gate is the lane alone: a plan or a shard that ran there is a workflow defect, not a pass.
-            [ "$PLAN" = skipped ] && [ "$SHARD" = skipped ] && [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "the dev gate ran a plan or shards (plan=$PLAN shards=$SHARD feed=$FEED shards-feed=$SHARD_FEED)"
+            [ "$PLAN" = skipped ] && [ "$SHARD" = skipped ] && [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] && [ "$BUILD" = skipped ] && [ "$SHARD_ONCE" = skipped ] || problem "the dev gate ran a plan or shards (plan=$PLAN shards=$SHARD feed=$FEED shards-feed=$SHARD_FEED build=$BUILD shards-once=$SHARD_ONCE)"
           else
             [ "$PLAN" = success ] || problem "the $GATE gate owes a shard plan and it did not succeed ($PLAN)"
             case "${COUNT:-}" in ''|*[!0-9]*|0) problem "the $GATE gate has no shards (count='${COUNT:-}')" ;; esac
-            # The mode picks the job pair that must be green; the other pair must have been skipped, never run beside it.
-            case "$MODE" in
-              token)
-                [ "$SHARD" = success ] || problem "not every test shard succeeded ($SHARD)"
-                [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "shard-restore is token and the feed job ran (feed=$FEED shards-feed=$SHARD_FEED)"
+            # The modes pick the job set that must be green; every other job must have been skipped, never run beside it.
+            case "$BUILD_MODE" in
+              per-shard)
+                [ "$BUILD" = skipped ] && [ "$SHARD_ONCE" = skipped ] || problem "shard-build is per-shard and the build job or the once shards ran (build=$BUILD shards-once=$SHARD_ONCE)"
+                case "$MODE" in
+                  token)
+                    [ "$SHARD" = success ] || problem "not every test shard succeeded ($SHARD)"
+                    [ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "shard-restore is token and the feed job ran (feed=$FEED shards-feed=$SHARD_FEED)"
+                    ;;
+                  artifact)
+                    [ "$FEED" = success ] || problem "the verified feed was not produced ($FEED)"
+                    [ "$SHARD_FEED" = success ] || problem "not every test shard succeeded ($SHARD_FEED)"
+                    [ "$SHARD" = skipped ] || problem "shard-restore is artifact and the token shards ran (shards=$SHARD)"
+                    ;;
+                  *) problem "shard-restore is '$MODE'" ;;
+                esac
                 ;;
-              artifact)
+              once)
+                [ "$MODE" = artifact ] || problem "shard-build is once and shard-restore is '$MODE', not artifact"
                 [ "$FEED" = success ] || problem "the verified feed was not produced ($FEED)"
-                [ "$SHARD_FEED" = success ] || problem "not every test shard succeeded ($SHARD_FEED)"
-                [ "$SHARD" = skipped ] || problem "shard-restore is artifact and the token shards ran (shards=$SHARD)"
+                [ "$BUILD" = success ] || problem "the one build did not succeed ($BUILD)"
+                [ "$SHARD_ONCE" = success ] || problem "not every test shard succeeded ($SHARD_ONCE)"
+                [ "$SHARD" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "shard-build is once and the per-shard jobs ran (shards=$SHARD shards-feed=$SHARD_FEED)"
                 ;;
-              *) problem "shard-restore is '$MODE'" ;;
+              *) problem "shard-build is '$BUILD_MODE'" ;;
             esac
           fi
           if [ "$bad" -ne 0 ]; then exit 1; fi
