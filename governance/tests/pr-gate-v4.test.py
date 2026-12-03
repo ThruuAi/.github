@@ -52,6 +52,14 @@ REFUSE = 'Refuse a GitHub-hosted runner'
 WSL = ['self-hosted', 'Linux', 'X64', 'pr-heavy']
 OCI = ['self-hosted', 'ARM64', 'Linux', 'ci-ephemeral']
 TWO = json.dumps([WSL, OCI])
+# The runner choice of the lane and of `build` (ThruuAi/.github#32): the hosted promotion runner only when the plan said so, else runner-heavy.
+HOSTED_RUNS_ON = "${{ fromJSON(needs.plan.outputs.hosted == 'true' && format('[\"{0}\"]', inputs.hosted-promotion-runner) || inputs.runner-heavy) }}"
+HOSTED = 'ubuntu-24.04'
+MINUTES_STEP = 'Hosted runner minutes (summed over every job and attempt)'
+RECORD = 'Record the runner minutes this job used (hosted only)'
+START = 'Note the job start (hosted minutes)'
+UPLOAD_MINUTES = 'Upload the runner minutes (hosted only)'
+HOSTED_JOBS = ('lane', 'build', 'shard', 'shard-feed')
 
 
 def load():
@@ -121,7 +129,7 @@ class Shape(unittest.TestCase):
         self.assertEqual(build['needs'], 'plan')
         for needle in ("needs.plan.result == 'success'", 'inputs.build-once', "inputs.shard-restore == 'token'", '!cancelled()'):
             self.assertIn(needle, build['if'])
-        self.assertEqual(build['runs-on'], '${{ fromJSON(inputs.runner-heavy) }}')
+        self.assertEqual(build['runs-on'], HOSTED_RUNS_ON)
 
     def test_the_build_job_builds_the_whole_solution_and_packs_without_the_token(self):
         names = [s.get('name') for s in self.jobs['build']['steps']]
@@ -274,9 +282,10 @@ class Verdict(Scratch):
 
 
 class Plan(Scratch):
-    def plan(self, command, base='test', other='', runners=TWO, cap='0', build_once='false'):
+    def plan(self, command, base='test', other='', runners=TWO, cap='0', build_once='false', hosted='', budget='120', lane='15', shard_minutes='60'):
         env = {'BASE': base, 'COMMAND_TEST': command if base != 'uat' else other, 'COMMAND_UAT': command if base == 'uat' else other,
-               'SHARD_RUNNERS': runners, 'MAX_SHARDS': cap, 'BUILD_ONCE': build_once}
+               'SHARD_RUNNERS': runners, 'MAX_SHARDS': cap, 'BUILD_ONCE': build_once,
+               'HOSTED_RUNNER': hosted, 'HOSTED_BUDGET': budget, 'LANE_MINUTES': lane, 'SHARD_MINUTES': shard_minutes}
         return self.run_step('plan', PLAN, **env)
 
     def build_once_matrix(self, projects, build_once='true'):
@@ -464,7 +473,7 @@ class SelfHostedOnly(Shape):
         self.assertIs(checkout[0]['with']['persist-credentials'], False)
 
     def test_every_job_routes_to_the_callers_runners(self):
-        self.assertEqual(self.jobs['lane']['runs-on'], '${{ fromJSON(inputs.runner-heavy) }}')
+        self.assertEqual(self.jobs['lane']['runs-on'], HOSTED_RUNS_ON)
         self.assertEqual(self.jobs['plan']['runs-on'], '${{ fromJSON(inputs.runner-light) }}')
         self.assertEqual(self.jobs['ci']['runs-on'], '${{ fromJSON(inputs.runner-light) }}')
         self.assertEqual(self.jobs['shard']['runs-on'], '${{ fromJSON(matrix.shard.runner) }}')
@@ -499,6 +508,351 @@ class SelfHostedOnly(Shape):
                     done = self.run_refusal(job, bad)
                     self.assertEqual(done.returncode, 1, f'{job} {bad!r}: ' + done.stdout)
                     self.assertIn('no GitHub-hosted runner', done.stdout)
+
+
+def evaluate(expression, **names):
+    """Evaluate a workflow expression made of ==, !=, &&, ||, string literals, fromJSON, format and the names in `names`."""
+    py = re.sub(r"^\$\{\{\s*|\s*\}\}$", '', expression.strip())
+    py = py.replace('&&', ' and ').replace('||', ' or ')
+    for dotted, var in (('github.event_name', 'EVENT'), ('github.base_ref', 'BASE'), ('needs.plan.outputs.hosted', 'PLAN_HOSTED'),
+                        ('inputs.hosted-promotion-runner', 'HOSTED_RUNNER'), ('inputs.runner-heavy', 'HEAVY')):
+        py = py.replace(dotted, var)
+    return eval(py, {'__builtins__': {}, 'fromJSON': json.loads, 'format': lambda f, *a: f.format(*a)}, names)
+
+
+class HostedPromotion(Scratch):
+    """ThruuAi/.github#32: hosted runners for a promotion pull request, opt-in, within a budget; the refusal stays everywhere else."""
+
+    def setUp(self):
+        super().setUp()
+        doc = load()
+        self.inputs = (doc.get('on') or doc.get(True))['workflow_call']['inputs']
+
+    def refusal(self, job):
+        return [s for s in self.jobs[job]['steps'] if s.get('name') == REFUSE][0]
+
+    def run_refusal(self, job, environment, ok=None):
+        env = {'RUNNER_ENVIRONMENT': environment}
+        if ok is not None:
+            env['HOSTED_OK'] = ok
+        return bash(self.refusal(job)['run'], env, self.work)
+
+    def test_the_two_inputs_are_optional_and_off_by_default(self):
+        self.assertEqual((self.inputs['hosted-promotion-runner']['type'], self.inputs['hosted-promotion-runner']['required'], self.inputs['hosted-promotion-runner']['default']), ('string', False, ''))
+        self.assertEqual((self.inputs['hosted-promotion-budget-minutes']['type'], self.inputs['hosted-promotion-budget-minutes']['required'], self.inputs['hosted-promotion-budget-minutes']['default']), ('number', False, 120))
+
+    def test_the_allowance_is_one_expression_in_the_four_jobs_that_may_run_hosted(self):
+        texts = {self.refusal(job)['env']['HOSTED_OK'] for job in HOSTED_JOBS}
+        self.assertEqual(len(texts), 1)
+        for job in ('plan', 'feed', 'ci'):
+            self.assertNotIn('env', self.refusal(job), job)
+            self.assertNotIn('github-hosted', self.refusal(job)['run'], job)
+
+    def test_the_allowance_holds_only_for_a_promotion_pull_request_with_the_input_set(self):
+        expression = self.refusal('lane')['env']['HOSTED_OK']
+        table = [('pull_request', 'test', HOSTED, 'true'), ('pull_request', 'uat', HOSTED, 'true'), ('pull_request', 'main', HOSTED, 'true'),
+                 ('pull_request', 'test', '', 'false'), ('pull_request', 'dev', HOSTED, 'false'), ('pull_request', '', HOSTED, 'false'),
+                 ('pull_request', 'feature-x', HOSTED, 'false'), ('push', 'test', HOSTED, 'false'), ('schedule', '', HOSTED, 'false'),
+                 ('workflow_dispatch', 'main', HOSTED, 'false'), ('push', 'uat', HOSTED, 'false')]
+        for event, base, runner, want in table:
+            with self.subTest(event=event, base=base, runner=runner):
+                self.assertEqual(evaluate(expression, EVENT=event, BASE=base, HOSTED_RUNNER=runner), want)
+
+    def test_a_dev_pull_request_with_the_input_set_still_refuses_a_hosted_runner(self):
+        ok = evaluate(self.refusal('lane')['env']['HOSTED_OK'], EVENT='pull_request', BASE='dev', HOSTED_RUNNER=HOSTED)
+        for job in HOSTED_JOBS:
+            with self.subTest(job=job):
+                done = self.run_refusal(job, 'github-hosted', ok)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn('no GitHub-hosted runner', done.stdout)
+
+    def test_a_test_uat_or_main_pull_request_with_the_input_set_allows_a_hosted_runner(self):
+        for base in ('test', 'uat', 'main'):
+            ok = evaluate(self.refusal('shard')['env']['HOSTED_OK'], EVENT='pull_request', BASE=base, HOSTED_RUNNER=HOSTED)
+            for job in HOSTED_JOBS:
+                with self.subTest(job=job, base=base):
+                    done = self.run_refusal(job, 'github-hosted', ok)
+                    self.assertEqual(done.returncode, 0, done.stdout)
+                    self.assertIn('promotion runner', done.stdout)
+
+    def test_the_allowance_needs_the_exact_true_and_the_exact_hosted_environment(self):
+        for job in HOSTED_JOBS:
+            for environment, ok in (('github-hosted', None), ('github-hosted', ''), ('github-hosted', 'false'), ('github-hosted', 'TRUE'), ('github-hosted', '1'),
+                                    ('Github-Hosted', 'true'), ('', 'true'), ('unknown', 'true')):
+                with self.subTest(job=job, environment=environment, ok=ok):
+                    self.assertEqual(self.run_refusal(job, environment, ok).returncode, 1)
+            self.assertEqual(self.run_refusal(job, 'self-hosted', 'false').returncode, 0)
+
+    def test_the_plan_the_feed_job_and_the_verdict_never_run_hosted_even_when_allowed(self):
+        for job in ('plan', 'feed', 'ci'):
+            with self.subTest(job=job):
+                done = self.run_refusal(job, 'github-hosted', 'true')
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertEqual(self.run_refusal(job, 'self-hosted', 'true').returncode, 0)
+
+    def test_the_lane_and_the_build_run_hosted_only_when_the_plan_said_so(self):
+        for job in ('lane', 'build'):
+            expression = self.jobs[job]['runs-on']
+            cases = [(dict(PLAN_HOSTED='true', HOSTED_RUNNER=HOSTED, HEAVY=json.dumps(WSL)), [HOSTED]),
+                     (dict(PLAN_HOSTED='false', HOSTED_RUNNER=HOSTED, HEAVY=json.dumps(WSL)), WSL),
+                     (dict(PLAN_HOSTED='', HOSTED_RUNNER=HOSTED, HEAVY=json.dumps(WSL)), WSL)]     # a dev pull request: the plan is skipped
+            for names, want in cases:
+                with self.subTest(job=job, names=names):
+                    self.assertEqual(evaluate(expression, **names), want)
+
+    def test_the_lane_waits_for_the_plan_but_still_runs_when_the_plan_is_skipped_or_failed(self):
+        self.assertEqual(self.jobs['lane']['needs'], 'plan')
+        self.assertEqual(self.jobs['lane']['if'], '${{ !cancelled() }}')
+
+    def test_the_shards_follow_the_planned_runner_and_the_plan_stays_self_hosted(self):
+        self.assertEqual(self.jobs['shard']['runs-on'], '${{ fromJSON(matrix.shard.runner) }}')
+        self.assertEqual(self.jobs['shard-feed']['runs-on'], '${{ fromJSON(matrix.shard.runner) }}')
+        for job in ('plan', 'ci'):
+            self.assertEqual(self.jobs[job]['runs-on'], '${{ fromJSON(inputs.runner-light) }}')
+        self.assertEqual(self.jobs['feed']['runs-on'], '${{ fromJSON(inputs.runner-heavy) }}')
+
+    def test_the_plan_publishes_its_decision_and_the_verdict_reads_it(self):
+        self.assertEqual(sorted(k for k in self.jobs['plan']['outputs'] if k in ('hosted', 'estimate', 'budget')), ['budget', 'estimate', 'hosted'])
+        env = [s for s in self.jobs['ci']['steps'] if s.get('name') == MINUTES_STEP][0]['env']
+        self.assertEqual((env['HOSTED'], env['ESTIMATE'], env['BUDGET']), ('${{ needs.plan.outputs.hosted }}', '${{ needs.plan.outputs.estimate }}', '${{ needs.plan.outputs.budget }}'))
+
+    def test_every_hosted_job_notes_its_start_and_records_and_uploads_its_minutes_per_attempt(self):
+        for job in HOSTED_JOBS:
+            names = [s['name'] for s in self.jobs[job]['steps']]
+            with self.subTest(job=job):
+                self.assertEqual(names[:2], [REFUSE, START])
+                self.assertEqual(names[-2:], [RECORD, UPLOAD_MINUTES])
+                upload = self.jobs[job]['steps'][-1]
+                self.assertIn('github.run_attempt', upload['with']['name'])
+                for step in self.jobs[job]['steps'][-2:] + [self.jobs[job]['steps'][1]]:
+                    self.assertIn("runner.environment == 'github-hosted'", step['if'])
+                for step in self.jobs[job]['steps'][-2:]:
+                    self.assertIn('always()', step['if'])
+        for job in ('plan', 'feed', 'ci'):
+            self.assertNotIn(RECORD, [s['name'] for s in self.jobs[job]['steps']])
+
+    def test_the_minutes_steps_run_always_and_can_never_change_the_verdict(self):
+        steps = [s for s in self.jobs['ci']['steps'] if s['name'] in (MINUTES_STEP, 'Receive the hosted minutes of every job')]
+        self.assertEqual(len(steps), 2)
+        for step in steps:
+            self.assertEqual(step['if'], '${{ always() }}', step['name'])
+            self.assertIs(step.get('continue-on-error'), True, step['name'])
+        names = [s['name'] for s in self.jobs['ci']['steps']]
+        self.assertEqual(names[:2], [REFUSE, VERDICT])
+        self.assertEqual(names[-1], MINUTES_STEP)
+
+    def test_the_verdict_job_asks_for_no_new_permission(self):
+        self.assertEqual(self.jobs['ci']['permissions'], {'contents': 'read'})
+        self.assertNotIn('pull-requests', json.dumps(self.jobs['ci']))
+
+    # the start note and the record step, RUN
+    def test_the_start_note_writes_a_timestamp(self):
+        for job in HOSTED_JOBS:
+            with self.subTest(job=job):
+                self.assertEqual(self.run_step(job, START).returncode, 0)
+                self.assertRegex(open(os.path.join(self.temp, 'hosted-job-start')).read().strip(), r'^\d{10}$')
+
+    def record(self, job, start_offset=None, key='lane', raw=None):
+        import time
+        if raw is not None:
+            open(os.path.join(self.temp, 'hosted-job-start'), 'w').write(raw)
+        elif start_offset is not None:
+            open(os.path.join(self.temp, 'hosted-job-start'), 'w').write(str(int(time.time()) - start_offset))
+        return self.run_step(job, RECORD, JOB_KEY=key)
+
+    def minutes_files(self):
+        folder = os.path.join(self.temp, 'hosted-minutes')
+        return {f: open(os.path.join(folder, f)).read() for f in sorted(os.listdir(folder))}
+
+    def test_the_record_rounds_up_to_whole_minutes_and_never_reports_zero(self):
+        for offset, want in ((0, 1), (1, 1), (60, 1), (61, 2), (119, 2), (125, 3), (600, 10)):
+            with self.subTest(offset=offset):
+                self.setUp()
+                done = self.record('lane', offset)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(self.minutes_files()['lane.tsv'], f'lane\t{want}\n')
+
+    def test_the_record_survives_a_missing_or_garbled_start_and_a_start_in_the_future(self):
+        for kwargs in ({}, {'raw': 'x'}, {'raw': ''}, {'start_offset': -5000}):
+            with self.subTest(kwargs=kwargs):
+                self.setUp()
+                self.assertEqual(self.record('build', key='build', **kwargs).returncode, 0)
+                self.assertEqual(self.minutes_files()['build.tsv'], 'build\t1\n')
+
+    def test_a_shard_label_becomes_a_safe_artifact_name_and_a_one_line_record(self):
+        for job in ('shard', 'shard-feed'):
+            self.setUp()
+            done = self.record(job, 130, key='E2E / 1 (a\tb)')
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(self.outputs()['safe'], 'E2E___1__a_b_')
+            self.assertEqual(self.minutes_files(), {'E2E___1__a_b_.tsv': 'E2E / 1 (ab)\t3\n'})
+
+    # the verdict's minutes, RUN
+    def write_minutes(self, **files):
+        folder = os.path.join(self.temp, 'hosted-minutes')
+        os.makedirs(folder, exist_ok=True)
+        for name, text in files.items():
+            open(os.path.join(folder, name), 'w').write(text)
+
+    def minutes(self, hosted='true', estimate='20', budget='120'):
+        summary = os.path.join(self.temp, 'summary.md')
+        done = self.run_step('ci', MINUTES_STEP, HOSTED=hosted, ESTIMATE=estimate, BUDGET=budget, MINUTES_DIR=os.path.join(self.temp, 'hosted-minutes'), GITHUB_STEP_SUMMARY=summary)
+        return done, (open(summary).read() if os.path.exists(summary) else '')
+
+    def test_the_verdict_reports_the_sum_of_every_jobs_minutes_on_the_summary_and_as_a_notice(self):
+        self.write_minutes(**{'lane.tsv': 'lane\t12\n', 'build.tsv': 'build\t7\n', 'S1.tsv': 'S1\t30\n', 'S2.tsv': 'S2\t5\n'})
+        done, summary = self.minutes(estimate='60')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('hosted runner minutes: 54 across 4 job record(s) (estimate 60, budget 120)', done.stdout)
+        self.assertIn('::notice::hosted runner minutes: 54', done.stdout)
+        for row in ('| lane | 12 |', '| build | 7 |', '| S1 | 30 |', '| S2 | 5 |'):
+            self.assertIn(row, summary)
+        self.assertNotIn('::warning::', done.stdout)
+
+    def test_the_verdict_sums_the_attempts_of_a_rerun_too(self):
+        self.write_minutes(**{'a1.tsv': 'S1\t30\n', 'a2.tsv': 'S1\t8\n'})
+        done, _ = self.minutes()
+        self.assertIn('hosted runner minutes: 38 across 2 job record(s)', done.stdout)
+
+    def test_the_verdict_warns_when_the_actual_minutes_pass_the_budget(self):
+        self.write_minutes(**{'S1.tsv': 'S1\t100\n', 'S2.tsv': 'S2\t30\n'})
+        done, _ = self.minutes(budget='120')
+        self.assertEqual(done.returncode, 0)
+        self.assertIn('::warning::the run used 130 hosted runner minutes, over the budget of 120', done.stdout)
+        self.write_minutes(**{'S2.tsv': 'S2\t20\n'})
+        done, _ = self.minutes(budget='120')
+        self.assertNotIn('::warning::', done.stdout)
+        done, _ = self.minutes(budget='')
+        self.assertEqual(done.returncode, 0)
+
+    def test_a_run_with_no_hosted_job_says_so_and_writes_no_summary(self):
+        done, summary = self.minutes(hosted='false')
+        self.assertEqual(done.returncode, 0)
+        self.assertIn('every job of this run was self-hosted', done.stdout)
+        self.assertEqual(summary, '')
+
+    def test_a_hosted_plan_with_no_records_is_a_warning_not_a_silence(self):
+        done, summary = self.minutes(hosted='true')
+        self.assertEqual(done.returncode, 0)
+        self.assertIn('no job recorded its minutes', done.stdout)
+        self.assertIn('0 across 0', done.stdout)
+
+    def test_garbled_records_are_ignored(self):
+        self.write_minutes(**{'ok.tsv': 'ok\t4\n', 'bad.tsv': 'bad\tx\nworse\t-3\nnone\n\t\n'})
+        done, _ = self.minutes()
+        self.assertIn('hosted runner minutes: 4 across 1 job record(s)', done.stdout)
+
+
+class HostedPlan(Plan):
+    def matrix(self, minutes):
+        return json.dumps([{'label': f'S{i}', 'project': 'p.csproj', 'filter': '', **({} if m is None else {'minutes': m})} for i, m in enumerate(minutes)])
+
+    def go(self, minutes, **kw):
+        done = self.plan(f"printf '%s' '{self.matrix(minutes)}'", **kw)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        out = self.outputs()
+        return [json.loads(m['runner']) for m in json.loads(out['matrix'])], out, done.stdout
+
+    def test_off_by_default_the_shards_stay_on_the_callers_runners(self):
+        runners, out, _ = self.go([10, 10, 10, 10])
+        self.assertEqual(runners, [WSL, OCI, WSL, OCI])
+        self.assertEqual(out['hosted'], 'false')
+
+    def test_a_test_base_pull_request_with_the_input_and_a_fitting_estimate_uses_the_hosted_runner(self):
+        for base in ('test', 'uat', 'main'):
+            with self.subTest(base=base):
+                self.setUp()
+                runners, out, said = self.go([20, 20, 20], base=base, hosted=HOSTED)
+                self.assertEqual(runners, [[HOSTED]] * 3)
+                self.assertEqual((out['hosted'], out['estimate'], out['budget']), ('true', '75', '120'))   # the lane's 15 plus 3 x 20
+                self.assertIn('hosted promotion runner', said)
+
+    def test_an_estimate_over_the_budget_falls_back_to_the_self_hosted_runners_with_a_notice(self):
+        runners, out, said = self.go([40, 40, 40], hosted=HOSTED, budget='120')   # 15 + 120 = 135
+        self.assertEqual(runners, [WSL, OCI, WSL])
+        self.assertEqual((out['hosted'], out['estimate']), ('false', '135'))
+        self.assertIn('::notice::hosted promotion runner not used: the estimate of 135 runner-minute(s) is over the budget of 120', said)
+
+    def test_the_budget_is_at_most_not_less_than(self):
+        self.assertEqual(self.go([35, 35, 35], hosted=HOSTED, budget='120')[1]['hosted'], 'true')    # 15 + 105 = 120
+        self.setUp()
+        self.assertEqual(self.go([35, 35, 36], hosted=HOSTED, budget='120')[1]['hosted'], 'false')   # 121
+
+    def test_the_budget_is_the_callers_and_defaults_to_120(self):
+        self.assertEqual(self.go([50, 50], hosted=HOSTED, budget='100')[1]['hosted'], 'false')
+        self.setUp()
+        self.assertEqual(self.go([50, 50], hosted=HOSTED, budget='115')[1]['hosted'], 'true')
+        self.setUp()
+        self.assertEqual(self.go([50, 50], hosted=HOSTED, budget='')[1]['budget'], '120')
+
+    def test_a_dev_or_other_base_with_the_input_set_never_uses_hosted(self):
+        for base in ('dev', 'feature-x', ''):
+            with self.subTest(base=base):
+                self.setUp()
+                runners, out, said = self.go([1, 1], base=base, hosted=HOSTED)
+                self.assertEqual(runners, [WSL, OCI])
+                self.assertEqual(out['hosted'], 'false')
+                self.assertNotIn('promotion runner', said)
+
+    def test_a_shard_that_gives_no_minutes_counts_at_the_shard_timeout_so_an_unmeasured_plan_never_goes_hosted(self):
+        runners, out, _ = self.go([None, None], hosted=HOSTED, shard_minutes='60')   # 15 + 120 = 135
+        self.assertEqual((out['hosted'], out['estimate']), ('false', '135'))
+        self.setUp()
+        self.assertEqual(self.go([None, None], hosted=HOSTED, shard_minutes='50')[1]['hosted'], 'true')   # 15 + 100
+
+    def test_minutes_are_rounded_up_per_shard_the_way_hosted_minutes_are_billed(self):
+        _, out, _ = self.go([0.2, 0.2, 0.2], hosted=HOSTED)
+        self.assertEqual(out['estimate'], '18')   # 15 + 3 x 1
+
+    def test_build_once_counts_the_build_job_at_the_lane_timeout_too(self):
+        _, out, _ = self.go([10], hosted=HOSTED, build_once='true')
+        self.assertEqual(out['estimate'], '40')   # 15 + 15 + 10
+        self.setUp()
+        _, out, _ = self.go([10], hosted=HOSTED, build_once='true', lane='20')
+        self.assertEqual(out['estimate'], '50')
+
+    def test_the_minutes_never_reach_the_matrix(self):
+        self.go([5, 5], hosted=HOSTED)
+        self.assertTrue(all('minutes' not in m for m in json.loads(self.outputs()['matrix'])))
+
+    def test_a_hosted_choice_still_validates_the_self_hosted_fallback(self):
+        done = self.plan(f"printf '%s' '{self.matrix([1])}'", hosted=HOSTED, runners=json.dumps([['ubuntu-24.04']]))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('shard-runners entry', done.stdout + done.stderr)
+
+    def test_the_hosted_runner_must_be_one_hosted_label(self):
+        for label in ('self-hosted', 'Linux', 'ubuntu-24.04,self-hosted', 'ubuntu-24.04 self-hosted', '["ubuntu-24.04"]', 'pr-heavy'):
+            with self.subTest(label=label):
+                self.setUp()
+                done = self.plan(f"printf '%s' '{self.matrix([1])}'", hosted=label)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn('not a single GitHub-hosted runner label', done.stdout + done.stderr)
+                self.assertNotIn('matrix', self.outputs())
+
+    def test_a_bad_minutes_value_or_budget_is_a_red_plan(self):
+        for minutes in ('"x"', '-1', 'true', 'NaN', 'Infinity', '[1]', 'null'):
+            with self.subTest(minutes=minutes):
+                self.setUp()
+                done = self.plan('echo \'[{"label":"A","project":"p","filter":"","minutes":%s}]\'' % minutes, hosted=HOSTED)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn('bad shard', done.stdout + done.stderr)
+        for budget in ('x', '-5', 'NaN'):
+            with self.subTest(budget=budget):
+                self.setUp()
+                done = self.plan(f"printf '%s' '{self.matrix([1])}'", hosted=HOSTED, budget=budget)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+
+    def test_an_unknown_shard_key_is_still_a_bad_shard(self):
+        done = self.plan('echo \'[{"label":"A","project":"p","filter":"","extra":1}]\'')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('bad shard', done.stdout + done.stderr)
+
+    def test_an_old_caller_without_the_new_inputs_gets_the_old_plan(self):
+        env = {'BASE': 'test', 'COMMAND_TEST': f"printf '%s' '{self.matrix([None, None])}'", 'COMMAND_UAT': '', 'SHARD_RUNNERS': TWO, 'MAX_SHARDS': '0', 'BUILD_ONCE': 'false'}
+        done = self.run_step('plan', PLAN, **env)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([json.loads(m['runner']) for m in json.loads(self.outputs()['matrix'])], [WSL, OCI])
+        self.assertEqual(self.outputs()['hosted'], 'false')
 
 
 class SelfHostedPlan(Plan):

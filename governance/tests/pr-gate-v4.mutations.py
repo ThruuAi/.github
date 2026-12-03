@@ -34,10 +34,25 @@ def sub(anchor, replacement, expected=1):
     return mutate
 
 
+def nth(anchor, replacement, n):
+    """Mutate only the n-th occurrence (1-based) of the anchor, for the jobs that share one text (the hosted refusal)."""
+    def mutate(text):
+        idx = -1
+        for _ in range(n):
+            idx = text.find(anchor, idx + 1)
+            if idx < 0:
+                return None, f'the anchor has no occurrence number {n}'
+        return text[:idx] + replacement + text[idx + len(anchor):], None
+    return mutate
+
+
+REFUSE_TEST = 'if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then'
+HOSTED_RUNS_ON = "${{ fromJSON(needs.plan.outputs.hosted == 'true' && format('[\"{0}\"]', inputs.hosted-promotion-runner) || inputs.runner-heavy) }}"
+BASE_CLAUSE = "(github.base_ref == 'test' || github.base_ref == 'main' || github.base_ref == 'uat') && inputs.hosted-promotion-runner != ''"
 MAIN_AS_TEST = "((github.base_ref == 'test' || github.base_ref == 'main') && 'test' || 'dev')"
 
 MUTANTS = {
-    'verdict skipped when the lane fails (success() instead of always())': sub("    if: ${{ always() }}\n", "    if: ${{ success() }}\n"),
+    'verdict skipped when the lane fails (success() instead of always())': sub("    needs: [lane, plan, build, feed, shard, shard-feed]\n    if: ${{ always() }}\n", "    needs: [lane, plan, build, feed, shard, shard-feed]\n    if: ${{ success() }}\n"),
     'verdict does not look at the lane': sub('[ "$LANE" = success ] || problem "the lane did not succeed ($LANE)"', 'true'),
     'verdict passes skipped shards': sub('[ "$SHARD" = success ] || problem "not every test shard succeeded ($SHARD)"',
                                          '[ "$SHARD" != failure ] || problem "not every test shard succeeded ($SHARD)"'),
@@ -68,7 +83,8 @@ MUTANTS = {
     'the SDK is stamped on a cold build too': sub('          if [ ! -s .ci-cache/tree-manifest.txt ]; then\n            echo "::warning::no compiled-output cache from the base branch; this is a cold build"\n            exit 0\n          fi', '          if [ ! -s .ci-cache/tree-manifest.txt ]; then\n            echo "::warning::no compiled-output cache from the base branch; this is a cold build"\n          fi', expected=4),
     # v4 (self-hosted only)
     'a default hosted runner comes back (runner-heavy has a default)': sub("          is not self-hosted fails the job at its first step.\n        type: string\n        required: true\n", "          is not self-hosted fails the job at its first step.\n        type: string\n        required: false\n        default: '[\"ubuntu-24.04\"]'\n"),
-    'the lane runs on a hosted label': sub("runs-on: ${{ fromJSON(inputs.runner-heavy) }}", "runs-on: ubuntu-24.04", expected=3),
+    'the lane and the build run on a hosted label whatever the plan said': sub(HOSTED_RUNS_ON, "ubuntu-24.04", expected=2),
+    'the feed job (it holds the package token) runs on a hosted label': sub("runs-on: ${{ fromJSON(inputs.runner-heavy) }}", "runs-on: ubuntu-24.04", expected=1),
     'the verdict runs on the heavy pool': sub("    if: ${{ always() }}\n    runs-on: ${{ fromJSON(inputs.runner-light) }}", "    if: ${{ always() }}\n    runs-on: ${{ fromJSON(inputs.runner-heavy) }}"),
     'the shards ignore the planned runner': sub("runs-on: ${{ fromJSON(matrix.shard.runner) }}", "runs-on: ${{ fromJSON(inputs.runner-heavy) }}", expected=2),
     'the hosted refusal passes a hosted runner': sub('if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then', 'if false; then', expected=7),
@@ -80,6 +96,54 @@ MUTANTS = {
     'the cap on the fan-out is not enforced': sub('          assert not cap or len(matrix) <= cap, f"the plan has {len(matrix)} shards, over the cap of {cap} (max-shards)"\n', ''),
     'the shard timeout default is 45 again': sub("        default: 60", "        default: 45"),
     'an ARM64 shard restores the X64 compiled output': sub("${{ runner.os }}${{ runner.arch != 'X64' && format('-{0}', runner.arch) || '' }}-", "${{ runner.os }}-", expected=8),
+    # hosted promotion runner (ThruuAi/.github#32)
+    'the hosted allowance ignores the base (a dev pull request may run hosted)': sub(BASE_CLAUSE, "inputs.hosted-promotion-runner != ''", expected=4),
+    'the hosted allowance ignores the input (every promotion runs hosted)': sub(" && inputs.hosted-promotion-runner != '' && 'true' || 'false'", " && 'true' || 'false'", expected=4),
+    'the hosted allowance ignores the event (a push or the nightly may run hosted)': sub("HOSTED_OK: ${{ github.event_name == 'pull_request' && (", "HOSTED_OK: ${{ (", expected=4),
+    'the hosted allowance accepts any value of HOSTED_OK': sub(' && [ "${HOSTED_OK:-}" = "true" ]', '', expected=4),
+    'the hosted allowance accepts any runner environment': sub('[ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && ', '', expected=4),
+    'the plan may run hosted': nth(REFUSE_TEST, 'if false; then', 2),
+    'the feed job may run hosted': nth(REFUSE_TEST, 'if false; then', 3),
+    'the verdict may run hosted': nth(REFUSE_TEST, 'if false; then', 7),
+    'the lane ignores the plan and always takes the heavy pool': sub(HOSTED_RUNS_ON, "${{ fromJSON(inputs.runner-heavy) }}", expected=2),
+    'the lane and the build go hosted whenever the input is set, whatever the plan said': sub("needs.plan.outputs.hosted == 'true' && format(", "inputs.hosted-promotion-runner != '' && format(", expected=2),
+    'the lane does not wait for the plan': sub("    needs: plan\n    if: ${{ !cancelled() }}\n", "", expected=1),
+    'the lane is skipped when the plan is skipped (dev)': sub("    if: ${{ !cancelled() }}\n    runs-on:", "    runs-on:", expected=1),
+    'the plan ignores the base when it allows hosted': sub('and os.environ.get("BASE") in ("test", "uat", "main")', 'and True'),
+    'the plan ignores the input when it allows hosted': sub('allowed = bool(hosted_runner) and ', 'allowed = '),
+    'the plan stays hosted over the budget': sub('use_hosted = allowed and estimate <= budget', 'use_hosted = allowed'),
+    'the budget is a strict less-than': sub('use_hosted = allowed and estimate <= budget', 'use_hosted = allowed and estimate < budget'),
+    'the plan never uses the hosted runner': sub('use_hosted = allowed and estimate <= budget', 'use_hosted = False'),
+    'the plan keeps the callers runners when it chose hosted': sub('                  m["runner"] = json.dumps([hosted_runner], separators=(",", ":"))\n', '                  pass\n'),
+    'the estimate leaves the lane out': sub('math.ceil(lane_minutes) * (2 if os.environ["BUILD_ONCE"] == "true" else 1) + ', '(2 if os.environ["BUILD_ONCE"] == "true" else 1) * 0 + '),
+    'the estimate leaves the build job out': sub('(2 if os.environ["BUILD_ONCE"] == "true" else 1)', '1'),
+    'the estimate counts a shard without minutes as free': sub('m.pop("minutes", shard_minutes)', 'm.pop("minutes", 0)'),
+    'the estimate does not round up': sub('sum(math.ceil(m.pop("minutes", shard_minutes)) for m in matrix)', 'sum(m.pop("minutes", shard_minutes) for m in matrix)'),
+    'the shard minutes leak into the matrix': sub('math.ceil(m.pop("minutes", shard_minutes))', 'math.ceil(m.get("minutes", shard_minutes))'),
+    'the plan accepts any hosted runner label': sub('              assert hosted.fullmatch(hosted_runner), f"hosted-promotion-runner {hosted_runner!r} is not a single GitHub-hosted runner label"\n', '              pass\n'),
+    'the plan accepts a bad minutes value': sub('                  assert ok, f"bad shard {m!r}: minutes must be a number of runner-minutes, 0 or more"\n', '                  pass\n'),
+    'the plan accepts any extra shard key': sub('<= set(m) <= {"label", "project", "filter", "minutes"}', '<= set(m)'),
+    'the plan publishes hosted as false': sub('print("true" if json.load(open(sys.argv[1]))["hosted"] else "false")', 'print("false")'),
+    'the budget default is not 120': sub("        type: number\n        required: false\n        default: 120\n", "        type: number\n        required: false\n        default: 100\n"),
+    'the verdict job asks for the actions permission': sub("    needs: [lane, plan, build, feed, shard, shard-feed]\n    if: ${{ always() }}\n    runs-on: ${{ fromJSON(inputs.runner-light) }}\n    timeout-minutes: 5\n    permissions:\n      contents: read\n", "    needs: [lane, plan, build, feed, shard, shard-feed]\n    if: ${{ always() }}\n    runs-on: ${{ fromJSON(inputs.runner-light) }}\n    timeout-minutes: 5\n    permissions:\n      contents: read\n      actions: read\n"),
+    'the minutes sum counts one per job': sub('total=$((total + minutes))', 'total=$((total + 1))'),
+    'the minutes sum keeps garbled records': sub("case \"$minutes\" in ''|*[!0-9]*) continue ;; esac\n              total", "true\n              total"),
+    'the minutes report says nothing in the summary': sub("printf '%s' \"$rows\"", 'true'),
+    'the minutes report is not an annotation': sub('echo "::notice::$line"', 'true'),
+    'the minutes report never warns over the budget': sub('if [ "$total" -gt "${BUDGET%.*}" ]; then', 'if false; then'),
+    'a self-hosted run writes a minutes summary too': sub('if [ "${HOSTED:-}" != "true" ] && [ "$count" -eq 0 ]; then', 'if false; then'),
+    'a hosted plan with no records is silent': sub('          if [ "$count" -eq 0 ]; then\n            echo "::warning::the plan chose the hosted runner but no job recorded its minutes"', '          if false; then\n            echo "::warning::the plan chose the hosted runner but no job recorded its minutes"'),
+    'the minutes step can fail the verdict': sub('      - name: Hosted runner minutes (summed over every job and attempt)\n        if: ${{ always() }}\n        continue-on-error: true\n', '      - name: Hosted runner minutes (summed over every job and attempt)\n        if: ${{ always() }}\n'),
+    'the minutes download can fail the verdict': sub('      - name: Receive the hosted minutes of every job\n        if: ${{ always() }}\n        continue-on-error: true\n', '      - name: Receive the hosted minutes of every job\n        if: ${{ always() }}\n'),
+    'the minutes step is skipped on a red verdict': sub('      - name: Hosted runner minutes (summed over every job and attempt)\n        if: ${{ always() }}\n', '      - name: Hosted runner minutes (summed over every job and attempt)\n        if: ${{ success() }}\n'),
+    'a job record is not rounded up': sub('minutes=$(( (secs + 59) / 60 ))', 'minutes=$(( secs / 60 ))', expected=4),
+    'a job record can be zero minutes': sub('[ "$minutes" -ge 1 ] || minutes=1', 'true', expected=4),
+    'a job record keeps an unsafe artifact name': sub("tr -c 'A-Za-z0-9._-' '_'", 'cat', expected=4),
+    'a job record keeps tabs and newlines of the label': sub("tr -d '\\t\\r\\n'", 'cat', expected=4),
+    'the minutes artifact is not per attempt': sub('name: hosted-minutes-${{ github.run_attempt }}-', 'name: hosted-minutes-', expected=4),
+    'a job record is skipped when the job failed': sub("if: ${{ always() && runner.environment == 'github-hosted' }}", "if: ${{ success() && runner.environment == 'github-hosted' }}", expected=8),
+    'a self-hosted job records minutes too': sub("if: ${{ always() && runner.environment == 'github-hosted' }}", "if: ${{ always() }}", expected=8),
+    'the job start is never noted': sub('        run: date +%s > "$RUNNER_TEMP/hosted-job-start"\n', '        run: "true"\n', expected=4),
     'the code-style step runs off dev too': sub(" && github.event_name == 'pull_request' && env.GATE == 'dev'", " && github.event_name == 'pull_request'"),
 }
 

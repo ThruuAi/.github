@@ -96,6 +96,24 @@ shards in half, and a repeated entry weights it). An empty value fails the run, 
 name `self-hosted`, that names a hosted label or that names the tst host (`tst-deploy`, `oci-linux`), and the first step of every job fails unless `RUNNER_ENVIRONMENT` is
 `self-hosted`. `max-shards` makes the plan fail above a cap on the fan-out; the shard timeout defaults to 60 minutes. The
 compiled-output cache key carries the architecture off X64 only, so an ARM64 shard never restores an X64 producer's obj/.
+
+**Hosted promotion runner (opt-in, owner decision 2026-12-03, #32).** Two optional inputs, mapped by the caller from repository
+variables: `hosted-promotion-runner` (one hosted label such as `ubuntu-24.04`; empty, the default, is off) and
+`hosted-promotion-budget-minutes` (default 120). When the input is set AND the pull request's base is `test`, `uat` or `main`,
+the lane, the build-once `build` job and the shards may run on that runner; every other case (a dev pull request, the nightly, a
+schedule, a push) keeps the hosted refusal, and the `plan`, `feed` and verdict jobs never run hosted. The `plan` estimates the
+run's summed runner-minutes: the lane (and, with `build-once`, the build job) at `timeout-minutes` each, plus each shard's
+optional `minutes` from the caller's matrix (the tier duration; a shard that gives none counts at `shard-timeout-minutes`, so an
+unmeasured plan never goes hosted by accident). Over the budget everything runs self-hosted, with a notice. Every hosted job records
+its own minutes (rounded up) in a small artifact per attempt; the `ci` verdict sums them on the run summary and as a notice, and
+warns when the actual sum passes the budget (it never fails the run: no check ends a run for its duration). It needs no permission
+beyond `contents: read`.
+
+*Re-runs.* Re-run only the failed jobs (`gh run rerun <id> --failed`), never the whole run. The plan's recorded answer is kept, so
+the lane, the build and the shards re-run on the same runner choice as the original, and the verdict adds the re-run's minutes to the
+earlier attempts' (artifacts are named per attempt). A caller that wants the whole suite again opens a new promotion, which plans
+(and budgets) afresh.
+
 Tests and mutation proof: `governance/tests/pr-gate-v4.test.py` and `pr-gate-v4.mutations.py`.
 
 ## .NET PR lane v2 (`dotnet-pr-v2.yml`)
