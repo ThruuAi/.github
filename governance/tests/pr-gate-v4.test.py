@@ -78,13 +78,13 @@ class Shape(unittest.TestCase):
         return found[0]
 
     def test_the_jobs_are_lane_plan_shard_and_the_verdict(self):
-        self.assertEqual(list(self.jobs), ['lane', 'plan', 'feed', 'shard', 'shard-feed', 'ci'])
+        self.assertEqual(list(self.jobs), ['lane', 'plan', 'feed', 'build', 'shard', 'shard-feed', 'ci'])
 
     def test_the_verdict_is_named_ci_runs_always_and_needs_every_other_job(self):
         ci = self.jobs['ci']
         self.assertEqual(ci['name'], 'ci')
         self.assertEqual(ci['if'], '${{ always() }}')   # a skipped required check counts as passed
-        self.assertEqual(sorted(ci['needs']), ['feed', 'lane', 'plan', 'shard', 'shard-feed'])
+        self.assertEqual(sorted(ci['needs']), ['build', 'feed', 'lane', 'plan', 'shard', 'shard-feed'])
 
     def test_no_other_job_is_named_ci(self):
         self.assertEqual([k for k, v in self.jobs.items() if v.get('name') == 'ci'], ['ci'])
@@ -97,18 +97,44 @@ class Shape(unittest.TestCase):
 
     def test_the_shards_need_a_green_plan_and_never_cancel_each_other(self):
         shard = self.jobs['shard']
-        self.assertEqual(shard['needs'], 'plan')
-        self.assertEqual(shard['if'], "${{ needs.plan.result == 'success' && inputs.shard-restore == 'token' }}")
+        self.assertEqual(shard['needs'], ['plan', 'build'])
+        # build-once off (the default): a skipped `build` must not stop the shards; on: they run only after a green `build`
+        self.assertEqual(shard['if'], "${{ !cancelled() && needs.plan.result == 'success' && inputs.shard-restore == 'token' && (!inputs.build-once || needs.build.result == 'success') }}")
         self.assertIs(shard['strategy']['fail-fast'], False)
         self.assertEqual(list(shard['strategy']['matrix']), ['shard'])
         self.assertTrue(shard['strategy']['matrix']['shard'].startswith('${{ fromJSON(needs.plan.outputs.matrix'))
 
     def test_the_package_token_reaches_a_restore_step_only(self):
-        for job in ('lane', 'shard'):
+        for job, restore in (('lane', 'Restore'), ('shard', 'Restore'), ('build', 'Restore (solution)')):
             holders = [s.get('name') for s in self.jobs[job]['steps'] if 'GH_PACKAGES_TOKEN' in str(s.get('env', {}))]
-            self.assertEqual(holders, ['Restore'], job)
+            self.assertEqual(holders, [restore], job)
         for job in ('plan', 'ci'):
             self.assertNotIn('GH_PACKAGES_TOKEN', json.dumps(self.jobs[job]))
+
+    def test_build_once_is_an_optional_boolean_input_that_defaults_to_off(self):
+        inputs = self.on['workflow_call']['inputs']
+        self.assertEqual((inputs['build-once']['type'], inputs['build-once']['required'], inputs['build-once']['default']), ('boolean', False, False))
+        self.assertEqual((inputs['bundle-script']['type'], inputs['bundle-script']['required'], inputs['bundle-script']['default']), ('string', False, ''))
+
+    def test_the_build_job_runs_once_after_a_green_plan_only_with_build_once_in_token_mode(self):
+        build = self.jobs['build']
+        self.assertEqual(build['needs'], 'plan')
+        for needle in ("needs.plan.result == 'success'", 'inputs.build-once', "inputs.shard-restore == 'token'", '!cancelled()'):
+            self.assertIn(needle, build['if'])
+        self.assertEqual(build['runs-on'], '${{ fromJSON(inputs.runner-heavy) }}')
+
+    def test_the_build_job_builds_the_whole_solution_and_packs_without_the_token(self):
+        names = [s.get('name') for s in self.jobs['build']['steps']]
+        self.assertIn('Build (Release, the whole solution, once)', names)
+        pack = self.step('build', "Pack each shard project's compiled output")
+        self.assertNotIn('GH_PACKAGES_TOKEN', json.dumps(pack))
+        self.assertLess(names.index('Restore (solution)'), names.index("Pack each shard project's compiled output"))
+
+    def test_a_shard_restores_and_builds_only_when_build_once_is_off_and_unpacks_only_when_it_is_on(self):
+        for name in ('Restore', 'Build (Release)'):
+            self.assertEqual(self.step('shard', name)['if'], '${{ !inputs.build-once }}')
+        for name in ('Receive the compiled test project (build-once)', 'Unpack it under this workspace (build-once)'):
+            self.assertEqual(self.step('shard', name)['if'], '${{ inputs.build-once }}')
 
     def test_every_job_has_read_only_contents(self):
         for name, job in self.jobs.items():
@@ -173,8 +199,8 @@ class Scratch(unittest.TestCase):
 
 
 class Verdict(Scratch):
-    def verdict(self, gate, lane, plan, shard, count=''):
-        return self.run_step('ci', VERDICT, GATE=gate, LANE=lane, PLAN=plan, SHARD=shard, COUNT=count)
+    def verdict(self, gate, lane, plan, shard, count='', build_once='false', build='skipped'):
+        return self.run_step('ci', VERDICT, GATE=gate, LANE=lane, PLAN=plan, SHARD=shard, COUNT=count, BUILD_ONCE=build_once, BUILD=build)
 
     def green(self, *args, **kw):
         done = self.verdict(*args, **kw)
@@ -213,6 +239,31 @@ class Verdict(Scratch):
                 self.red(gate, 'success', 'success', 'cancelled', count='3', said='not every test shard succeeded')
                 self.red(gate, 'success', 'success', 'skipped', count='3', said='not every test shard succeeded')
 
+    def test_build_once_off_is_the_old_verdict_and_an_unset_build_counts_as_skipped(self):
+        for gate in ('test', 'uat'):
+            with self.subTest(gate=gate):
+                self.green(gate, 'success', 'success', 'success', count='4', build_once='false', build='skipped')
+                self.green(gate, 'success', 'success', 'success', count='4', build_once='false', build='')
+
+    def test_build_once_off_with_a_build_job_that_ran_is_red(self):
+        for build in ('success', 'failure', 'cancelled'):
+            with self.subTest(build=build):
+                self.red('test', 'success', 'success', 'success', count='4', build=build, said='build-once is off and the build job ran')
+
+    def test_build_once_on_needs_a_green_build(self):
+        for gate in ('test', 'uat'):
+            with self.subTest(gate=gate):
+                self.green(gate, 'success', 'success', 'success', count='4', build_once='true', build='success')
+
+    def test_build_once_on_is_red_when_the_build_failed_was_cancelled_or_never_ran(self):
+        for build in ('failure', 'cancelled', 'skipped', ''):
+            with self.subTest(build=build):
+                # the shards are green here on purpose: only the build can make this red, so a verdict that ignores it passes and fails the test
+                self.red('test', 'success', 'success', 'success', count='4', build_once='true', build=build, said='build-once is on and the build job did not succeed')
+
+    def test_the_dev_gate_that_ran_a_build_is_red(self):
+        self.red('dev', 'success', 'skipped', 'skipped', build='success', said='the dev gate ran a plan or shards')
+
     def test_a_plan_with_no_shards_is_red_even_when_everything_else_is_green(self):
         for count in ('', '0', 'x', '-1'):
             with self.subTest(count=count):
@@ -223,10 +274,59 @@ class Verdict(Scratch):
 
 
 class Plan(Scratch):
-    def plan(self, command, base='test', other='', runners=TWO, cap='0'):
+    def plan(self, command, base='test', other='', runners=TWO, cap='0', build_once='false'):
         env = {'BASE': base, 'COMMAND_TEST': command if base != 'uat' else other, 'COMMAND_UAT': command if base == 'uat' else other,
-               'SHARD_RUNNERS': runners, 'MAX_SHARDS': cap}
+               'SHARD_RUNNERS': runners, 'MAX_SHARDS': cap, 'BUILD_ONCE': build_once}
         return self.run_step('plan', PLAN, **env)
+
+    def build_once_matrix(self, projects, build_once='true'):
+        shards = [{'label': f'S{i}', 'project': p, 'filter': ''} for i, p in enumerate(projects)]
+        return self.plan(f"printf '%s' '{json.dumps(shards)}'", build_once=build_once)
+
+    def test_without_build_once_no_shard_names_a_bundle(self):
+        done = self.build_once_matrix(['a/A.csproj', 'b/B.csproj'], build_once='false')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(all('bundle' not in m for m in json.loads(self.outputs()['matrix'])))
+
+    def test_with_build_once_each_distinct_project_is_one_bundle_in_order_of_first_appearance(self):
+        done = self.build_once_matrix(['a/A.csproj', 'b/B.csproj', 'a/A.csproj', 'c/C.csproj'])
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([m['bundle'] for m in json.loads(self.outputs()['matrix'])], ['p1', 'p2', 'p1', 'p3'])
+        self.assertEqual(json.loads(self.outputs()['projects']), ['a/A.csproj', 'b/B.csproj', 'c/C.csproj'])
+
+    def test_with_build_once_a_fifth_project_is_a_red_plan(self):
+        done = self.build_once_matrix([f'd{i}/P{i}.csproj' for i in range(5)])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('at most 4 projects', done.stdout + done.stderr)
+
+    def test_with_build_once_a_project_that_is_not_a_plain_csproj_path_is_red(self):
+        for project in ('a/A.vbproj', 'a/../A.csproj', '/abs/A.csproj', 'a b/A.csproj'):
+            with self.subTest(project=project):
+                done = self.build_once_matrix([project])
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn('plain .csproj path', done.stdout + done.stderr)
+
+    def test_the_same_odd_project_is_fine_when_build_once_is_off(self):
+        self.assertEqual(self.build_once_matrix(['a/A.vbproj'], build_once='false').returncode, 0)
+
+    def mode(self, **env):
+        base = {'MODE': 'token', 'TOOLS': '', 'DOWNLOAD': '', 'REBIND': '', 'DATA': '', 'BUILD_ONCE': 'false', 'BUNDLE': ''}
+        return self.run_step('plan', 'Check the shard restore mode', **{**base, **env})
+
+    def test_the_restore_mode_check_is_unchanged_with_build_once_off_whatever_the_bundle_script(self):
+        self.assertEqual(self.mode().returncode, 0)
+        self.assertEqual(self.mode(BUNDLE='../x').returncode, 0)
+        self.assertNotEqual(self.mode(MODE='nope').returncode, 0)
+
+    def test_build_once_needs_token_mode_and_a_plain_bundle_script(self):
+        ok = 'infra/ci/test_output_bundle.py'
+        self.assertEqual(self.mode(BUILD_ONCE='true', BUNDLE=ok).returncode, 0)
+        done = self.mode(BUILD_ONCE='true', BUNDLE=ok, MODE='artifact', TOOLS='t', DOWNLOAD='d', REBIND='r')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("needs shard-restore 'token'", done.stdout + done.stderr)
+        for bundle in ('', '../x.py', 'a/../x.py', 'a//x.py', './x.py', '/abs.py', 'a b.py', 'x' * 201):
+            with self.subTest(bundle=bundle):
+                self.assertNotEqual(self.mode(BUILD_ONCE='true', BUNDLE=bundle).returncode, 0)
 
     def test_a_valid_matrix_is_published_with_its_count(self):
         shards = [{'label': 'A', 'project': 'p.csproj', 'filter': 'FullyQualifiedName~X.'}, {'label': 'B', 'project': 'p.csproj', 'filter': ''}]
@@ -278,16 +378,17 @@ class ShardTest(Scratch):
         path = os.path.join(bindir, 'dotnet')
         with open(path, 'w') as handle:
             handle.write(f'''#!/usr/bin/env bash
+printf '%s\\n' "$*" > "{self.root}/dotnet-args"
 out=""; while [ $# -gt 0 ]; do case "$1" in --results-directory) out="$2"; shift;; esac; shift; done
 mkdir -p "$out"; printf '<TestRun><ResultSummary><Counters total="{total}" executed="{total}"/></ResultSummary></TestRun>' > "$out/Shard_1.trx"
 ''')
         os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
         return bindir
 
-    def run_test(self, total, label='Shard 1', filter_text='FullyQualifiedName~X.'):
+    def run_test(self, total, label='Shard 1', filter_text='FullyQualifiedName~X.', build_once='false', project='p.csproj'):
         bindir = self.fake_dotnet(total)
         return self.run_step('shard', TEST, PATH=bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin'), LABEL=label,
-                             PROJECT='p.csproj', FILTER=filter_text, HANG='20m')
+                             PROJECT=project, FILTER=filter_text, HANG='20m', BUILD_ONCE=build_once)
 
     def test_a_shard_that_ran_tests_passes(self):
         done = self.run_test(12)
@@ -296,6 +397,38 @@ mkdir -p "$out"; printf '<TestRun><ResultSummary><Counters total="{total}" execu
 
     def test_a_filter_that_selects_nothing_fails_the_shard(self):
         done = self.run_test(0)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('selected no tests', done.stdout)
+
+    def dotnet_args(self):
+        return open(os.path.join(self.root, 'dotnet-args')).read()
+
+    def test_without_build_once_the_shard_tests_the_project_without_building(self):
+        self.assertEqual(self.run_test(5).returncode, 0)
+        args = self.dotnet_args()
+        self.assertTrue(args.startswith('test p.csproj --no-build --no-restore -c Release'), args)
+
+    def test_with_build_once_the_shard_tests_the_unpacked_assembly_not_the_project(self):
+        dll = os.path.join(self.work, 'src', 'T', 'bin', 'Release', 'net10.0', 'T.dll')
+        os.makedirs(os.path.dirname(dll))
+        open(dll, 'w').close()
+        done = self.run_test(5, build_once='true', project='src/T/T.csproj')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        args = self.dotnet_args()
+        self.assertTrue(args.startswith('test src/T/bin/Release/net10.0/T.dll'), args)
+        self.assertNotIn('.csproj', args)
+
+    def test_with_build_once_a_missing_assembly_fails_the_shard_before_dotnet_runs(self):
+        done = self.run_test(5, build_once='true', project='src/T/T.csproj')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('is not there after the unpack', done.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'dotnet-args')))
+
+    def test_with_build_once_a_filter_that_selects_nothing_still_fails_the_shard(self):
+        dll = os.path.join(self.work, 'src', 'T', 'bin', 'Release', 'net10.0', 'T.dll')
+        os.makedirs(os.path.dirname(dll))
+        open(dll, 'w').close()
+        done = self.run_test(0, build_once='true', project='src/T/T.csproj')
         self.assertNotEqual(done.returncode, 0)
         self.assertIn('selected no tests', done.stdout)
 
