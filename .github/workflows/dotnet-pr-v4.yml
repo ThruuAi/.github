@@ -293,6 +293,26 @@ on:
         type: string
         required: false
         default: ""
+      hosted-promotion-runner:
+        description: >-
+          Opt-in (owner decision 2026-12-03, ThruuAi/.github#32). A single GitHub-hosted runner label. When set, a pull request
+          whose base is test, uat or main may run its lane, its build-once `build` job and its shards on that runner, but only
+          when the plan's estimate of the run's summed runner-minutes is within `hosted-promotion-budget-minutes`; over the
+          budget they run on the self-hosted runners as before, with a notice. Empty (the default) is off: every job stays
+          self-hosted. Whatever the value, a pull request into any other base, the nightly, a schedule and a push never use it,
+          and the plan, the feed job and the verdict never run on it. The caller maps it from a repository variable.
+        type: string
+        required: false
+        default: ""
+      hosted-promotion-budget-minutes:
+        description: >-
+          With `hosted-promotion-runner`. The most runner-minutes, summed across the parallel jobs, one promotion run may spend on
+          the hosted runner. The plan estimates the run (the lane and, with `build-once`, the build job at `timeout-minutes`
+          each, plus each shard's `minutes` from the caller's matrix, or `shard-timeout-minutes` for a shard that gives none)
+          and runs everything self-hosted when the estimate is over this number.
+        type: number
+        required: false
+        default: 120
     secrets:
       GH_PACKAGES_TOKEN:
         description: Read-only token for the private package feed (read:packages).
@@ -302,9 +322,14 @@ permissions:
   contents: read
 
 jobs:
+  # The lane waits for the plan (an instant skip on a dev pull request) only to learn where to run: the plan decides, once, whether this run
+  # uses the hosted promotion runner, and the lane, `build` and the shards all follow that one answer. `!cancelled()` keeps the lane running when
+  # the plan failed (it then runs self-hosted and the verdict is red anyway). A re-run of failed jobs keeps the plan's recorded answer.
   lane:
     name: lane
-    runs-on: ${{ fromJSON(inputs.runner-heavy) }}
+    needs: plan
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.hosted == 'true' && format('["{0}"]', inputs.hosted-promotion-runner) || inputs.runner-heavy) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
@@ -318,11 +343,23 @@ jobs:
     steps:
       # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
       - name: Refuse a GitHub-hosted runner
+        env:
+          # The one allowance (ThruuAi/.github#32): a pull request into test, uat or main, and the caller set `hosted-promotion-runner`.
+          # Everything else (a dev pull request, the nightly, a schedule, a push) keeps the refusal.
+          HOSTED_OK: ${{ github.event_name == 'pull_request' && (github.base_ref == 'test' || github.base_ref == 'main' || github.base_ref == 'uat') && inputs.hosted-promotion-runner != '' && 'true' || 'false' }}
         run: |
           if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
-            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
-            exit 1
+            if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ "${HOSTED_OK:-}" = "true" ]; then
+              echo "::notice::this job runs on the GitHub-hosted promotion runner (hosted-promotion-runner is set and the base is test, uat or main)"
+            else
+              echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+              exit 1
+            fi
           fi
+
+      - name: Note the job start (hosted minutes)
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: date +%s > "$RUNNER_TEMP/hosted-job-start"
 
       # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
       - name: Use job-owned NuGet locations
@@ -728,6 +765,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Record the runner minutes this job used (hosted only)
+        id: hosted-minutes
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        env:
+          JOB_KEY: lane
+        run: |
+          set -uo pipefail
+          now="$(date +%s)"; start="$(cat "$RUNNER_TEMP/hosted-job-start" 2>/dev/null || echo "$now")"
+          case "$start" in ''|*[!0-9]*) start="$now" ;; esac
+          secs=$((now - start)); [ "$secs" -ge 0 ] || secs=0
+          minutes=$(( (secs + 59) / 60 )); [ "$minutes" -ge 1 ] || minutes=1
+          safe="$(printf '%s' "$JOB_KEY" | tr -c 'A-Za-z0-9._-' '_')"
+          label="$(printf '%s' "$JOB_KEY" | tr -d '\t\r\n')"
+          mkdir -p "$RUNNER_TEMP/hosted-minutes"
+          printf '%s\t%s\n' "$label" "$minutes" > "$RUNNER_TEMP/hosted-minutes/$safe.tsv"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+          echo "$label used $minutes hosted runner minute(s)"
+
+      - name: Upload the runner minutes (hosted only)
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-minutes-${{ github.run_attempt }}-${{ steps.hosted-minutes.outputs.safe }}
+          path: ${{ runner.temp }}/hosted-minutes/${{ steps.hosted-minutes.outputs.safe }}.tsv
+          if-no-files-found: warn
+          retention-days: 2
+
   # The matrix of the test and uat gates, printed by the caller's own command. It runs the head's script on the merge
   # checkout: that is the same trust as running the head's tests (a pull request can edit those too; the reviewer of a
   # `.github/**` or `infra/ci/**` change reads it), and it never sees the package token.
@@ -742,6 +806,9 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
       projects: ${{ steps.plan.outputs.projects }}
+      hosted: ${{ steps.plan.outputs.hosted }}
+      estimate: ${{ steps.plan.outputs.estimate }}
+      budget: ${{ steps.plan.outputs.budget }}
     steps:
       # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
       - name: Refuse a GitHub-hosted runner
@@ -794,6 +861,10 @@ jobs:
           SHARD_RUNNERS: ${{ inputs.shard-runners }}
           MAX_SHARDS: ${{ inputs.max-shards }}
           BUILD_ONCE: ${{ inputs.build-once }}
+          HOSTED_RUNNER: ${{ inputs.hosted-promotion-runner }}
+          HOSTED_BUDGET: ${{ inputs.hosted-promotion-budget-minutes }}
+          LANE_MINUTES: ${{ inputs.timeout-minutes }}
+          SHARD_MINUTES: ${{ inputs.shard-timeout-minutes }}
         run: |
           set -euo pipefail
           command="$COMMAND_TEST"; [ "$BASE" = uat ] && command="$COMMAND_UAT"
@@ -806,15 +877,20 @@ jobs:
           # Then each shard gets its runner, round-robin over `shard-runners` (each entry a label array that names
           # self-hosted and no hosted label), and the plan fails when it is over `max-shards`.
           python3 - "$RUNNER_TEMP/matrix.json" <<'PY'
-          import json, os, re, sys
+          import json, math, os, re, sys
           hosted = re.compile(r"(?<![A-Za-z0-9_.-])(?:ubuntu|windows|macos)(?:-[A-Za-z0-9._-]+)?(?![A-Za-z0-9_.-])", re.I)
           matrix = json.load(open(sys.argv[1]))
           assert isinstance(matrix, list) and matrix, "the plan is empty"
           labels = [m["label"] for m in matrix]
           assert len(set(labels)) == len(labels), "duplicate shard labels"
           for m in matrix:
-              assert set(m) == {"label", "project", "filter"} and all(isinstance(v, str) for v in m.values()), f"bad shard {m!r}"
+              assert {"label", "project", "filter"} <= set(m) <= {"label", "project", "filter", "minutes"}, f"bad shard {m!r}"
+              assert all(isinstance(m[k], str) for k in ("label", "project", "filter")), f"bad shard {m!r}"
               assert m["label"] and m["project"], f"bad shard {m!r}"
+              # `minutes` (optional): the shard's expected runner-minutes, from the caller's tier durations; the hosted estimate uses it.
+              if "minutes" in m:
+                  ok = isinstance(m["minutes"], (int, float)) and not isinstance(m["minutes"], bool) and 0 <= m["minutes"] < 100000
+                  assert ok, f"bad shard {m!r}: minutes must be a number of runner-minutes, 0 or more"
           cap = int(os.environ["MAX_SHARDS"] or 0)
           assert cap >= 0, f"max-shards is negative ({cap})"
           assert not cap or len(matrix) <= cap, f"the plan has {len(matrix)} shards, over the cap of {cap} (max-shards)"
@@ -828,6 +904,33 @@ jobs:
               assert not {"tst-deploy", "oci-linux"} & set(entry), f"shard-runners entry {entry!r} names the tst deployment host, which never runs a pull request's tests"
           for i, m in enumerate(matrix):
               m["runner"] = json.dumps(runners[i % len(runners)], separators=(",", ":"))
+          # The hosted promotion runner (ThruuAi/.github#32). Allowed ONLY for a pull request into test, uat or main (this job's own `if`
+          # already says so; checked again here) AND when the caller set the input; then only when the estimated runner-minutes of the whole
+          # run (lane, and with build-once the build job, at the lane's timeout each, plus every shard's `minutes`, or the shard timeout when
+          # it gives none, each rounded up the way hosted minutes are billed) fit the budget. Over the budget everything stays self-hosted.
+          def number(name, default):
+              raw = os.environ.get(name, "").strip()
+              if not raw:
+                  return default
+              value = float(raw)
+              assert value >= 0, f"{name} is not a number of minutes, 0 or more ({raw!r})"
+              return value
+          hosted_runner = os.environ.get("HOSTED_RUNNER", "").strip()
+          budget = number("HOSTED_BUDGET", 120)
+          lane_minutes = number("LANE_MINUTES", 15)
+          shard_minutes = number("SHARD_MINUTES", 60)
+          if hosted_runner:
+              assert hosted.fullmatch(hosted_runner), f"hosted-promotion-runner {hosted_runner!r} is not a single GitHub-hosted runner label"
+          estimate = math.ceil(lane_minutes) * (2 if os.environ["BUILD_ONCE"] == "true" else 1) + sum(math.ceil(m.pop("minutes", shard_minutes)) for m in matrix)
+          allowed = bool(hosted_runner) and os.environ.get("BASE") in ("test", "uat", "main")
+          use_hosted = allowed and estimate <= budget
+          if allowed and not use_hosted:
+              print(f"::notice::hosted promotion runner not used: the estimate of {estimate} runner-minute(s) is over the budget of {budget:g}; the lane, the build and the shards run on the self-hosted runners")
+          if use_hosted:
+              print(f"::notice::hosted promotion runner: estimate {estimate} runner-minute(s), budget {budget:g}")
+              for m in matrix:
+                  m["runner"] = json.dumps([hosted_runner], separators=(",", ":"))
+          json.dump({"hosted": use_hosted, "estimate": estimate, "budget": budget}, open(sys.argv[1] + ".hosted", "w"))
           # build-once: each distinct shard project is one bundle, p1..p4 in order of first appearance (the `build` job packs and
           # uploads exactly these, in four fixed upload slots; a fifth project is a broken plan, not a bundle that is silently missing).
           projects = list(dict.fromkeys(m["project"] for m in matrix))
@@ -843,6 +946,9 @@ jobs:
           echo "matrix=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           echo "count=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           echo "projects=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(",", ":")))' "$RUNNER_TEMP/matrix.json.projects")" >> "$GITHUB_OUTPUT"
+          echo "hosted=$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1]))["hosted"] else "false")' "$RUNNER_TEMP/matrix.json.hosted")" >> "$GITHUB_OUTPUT"
+          echo "estimate=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["estimate"])' "$RUNNER_TEMP/matrix.json.hosted")" >> "$GITHUB_OUTPUT"
+          echo "budget=$(python3 -c 'import json,sys; print("%g" % json.load(open(sys.argv[1]))["budget"])' "$RUNNER_TEMP/matrix.json.hosted")" >> "$GITHUB_OUTPUT"
 
   # The package-authorised half of `shard-restore: artifact`: the only job of the shard path that holds the package token.
   # It runs NO code of the pull request. Its scripts come from the base commit (`HEAD^1` of the merge checkout), the
@@ -948,7 +1054,7 @@ jobs:
     name: build
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.build-once && inputs.shard-restore == 'token' }}
-    runs-on: ${{ fromJSON(inputs.runner-heavy) }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.hosted == 'true' && format('["{0}"]', inputs.hosted-promotion-runner) || inputs.runner-heavy) }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -960,11 +1066,23 @@ jobs:
     steps:
       # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
       - name: Refuse a GitHub-hosted runner
+        env:
+          # The one allowance (ThruuAi/.github#32): a pull request into test, uat or main, and the caller set `hosted-promotion-runner`.
+          # Everything else (a dev pull request, the nightly, a schedule, a push) keeps the refusal.
+          HOSTED_OK: ${{ github.event_name == 'pull_request' && (github.base_ref == 'test' || github.base_ref == 'main' || github.base_ref == 'uat') && inputs.hosted-promotion-runner != '' && 'true' || 'false' }}
         run: |
           if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
-            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
-            exit 1
+            if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ "${HOSTED_OK:-}" = "true" ]; then
+              echo "::notice::this job runs on the GitHub-hosted promotion runner (hosted-promotion-runner is set and the base is test, uat or main)"
+            else
+              echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+              exit 1
+            fi
           fi
+
+      - name: Note the job start (hosted minutes)
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: date +%s > "$RUNNER_TEMP/hosted-job-start"
 
       # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
       - name: Use job-owned NuGet locations
@@ -1174,6 +1292,33 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      - name: Record the runner minutes this job used (hosted only)
+        id: hosted-minutes
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        env:
+          JOB_KEY: build
+        run: |
+          set -uo pipefail
+          now="$(date +%s)"; start="$(cat "$RUNNER_TEMP/hosted-job-start" 2>/dev/null || echo "$now")"
+          case "$start" in ''|*[!0-9]*) start="$now" ;; esac
+          secs=$((now - start)); [ "$secs" -ge 0 ] || secs=0
+          minutes=$(( (secs + 59) / 60 )); [ "$minutes" -ge 1 ] || minutes=1
+          safe="$(printf '%s' "$JOB_KEY" | tr -c 'A-Za-z0-9._-' '_')"
+          label="$(printf '%s' "$JOB_KEY" | tr -d '\t\r\n')"
+          mkdir -p "$RUNNER_TEMP/hosted-minutes"
+          printf '%s\t%s\n' "$label" "$minutes" > "$RUNNER_TEMP/hosted-minutes/$safe.tsv"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+          echo "$label used $minutes hosted runner minute(s)"
+
+      - name: Upload the runner minutes (hosted only)
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-minutes-${{ github.run_attempt }}-${{ steps.hosted-minutes.outputs.safe }}
+          path: ${{ runner.temp }}/hosted-minutes/${{ steps.hosted-minutes.outputs.safe }}.tsv
+          if-no-files-found: warn
+          retention-days: 2
+
   # The test shards of the test and uat gates: one job per matrix entry, each restoring the lane's caches, building only
   # its test project and running its filter. This is the `shard-restore: token` job (the default): its Restore step holds
   # the package token. `shard-feed` below is the same job without the secret.
@@ -1200,11 +1345,23 @@ jobs:
     steps:
       # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
       - name: Refuse a GitHub-hosted runner
+        env:
+          # The one allowance (ThruuAi/.github#32): a pull request into test, uat or main, and the caller set `hosted-promotion-runner`.
+          # Everything else (a dev pull request, the nightly, a schedule, a push) keeps the refusal.
+          HOSTED_OK: ${{ github.event_name == 'pull_request' && (github.base_ref == 'test' || github.base_ref == 'main' || github.base_ref == 'uat') && inputs.hosted-promotion-runner != '' && 'true' || 'false' }}
         run: |
           if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
-            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
-            exit 1
+            if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ "${HOSTED_OK:-}" = "true" ]; then
+              echo "::notice::this job runs on the GitHub-hosted promotion runner (hosted-promotion-runner is set and the base is test, uat or main)"
+            else
+              echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+              exit 1
+            fi
           fi
+
+      - name: Note the job start (hosted minutes)
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: date +%s > "$RUNNER_TEMP/hosted-job-start"
 
       # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
       - name: Use job-owned NuGet locations
@@ -1423,6 +1580,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Record the runner minutes this job used (hosted only)
+        id: hosted-minutes
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        env:
+          JOB_KEY: ${{ matrix.shard.label }}
+        run: |
+          set -uo pipefail
+          now="$(date +%s)"; start="$(cat "$RUNNER_TEMP/hosted-job-start" 2>/dev/null || echo "$now")"
+          case "$start" in ''|*[!0-9]*) start="$now" ;; esac
+          secs=$((now - start)); [ "$secs" -ge 0 ] || secs=0
+          minutes=$(( (secs + 59) / 60 )); [ "$minutes" -ge 1 ] || minutes=1
+          safe="$(printf '%s' "$JOB_KEY" | tr -c 'A-Za-z0-9._-' '_')"
+          label="$(printf '%s' "$JOB_KEY" | tr -d '\t\r\n')"
+          mkdir -p "$RUNNER_TEMP/hosted-minutes"
+          printf '%s\t%s\n' "$label" "$minutes" > "$RUNNER_TEMP/hosted-minutes/$safe.tsv"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+          echo "$label used $minutes hosted runner minute(s)"
+
+      - name: Upload the runner minutes (hosted only)
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-minutes-${{ github.run_attempt }}-${{ steps.hosted-minutes.outputs.safe }}
+          path: ${{ runner.temp }}/hosted-minutes/${{ steps.hosted-minutes.outputs.safe }}.tsv
+          if-no-files-found: warn
+          retention-days: 2
+
   # The `shard-restore: artifact` job: `shard` without the package secret (it does not mention `secrets.` at all), restoring from the
   # directory `feed` verified. Every step but the restore is the shard's, and governance/tests/pr-gate-v4-feed.test.py keeps it so.
   shard-feed:
@@ -1446,11 +1630,23 @@ jobs:
     steps:
       # FIRST: no GitHub-hosted runner, ever (owner order 2026-11-24). RUNNER_ENVIRONMENT is set by the runner itself.
       - name: Refuse a GitHub-hosted runner
+        env:
+          # The one allowance (ThruuAi/.github#32): a pull request into test, uat or main, and the caller set `hosted-promotion-runner`.
+          # Everything else (a dev pull request, the nightly, a schedule, a push) keeps the refusal.
+          HOSTED_OK: ${{ github.event_name == 'pull_request' && (github.base_ref == 'test' || github.base_ref == 'main' || github.base_ref == 'uat') && inputs.hosted-promotion-runner != '' && 'true' || 'false' }}
         run: |
           if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then
-            echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
-            exit 1
+            if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ "${HOSTED_OK:-}" = "true" ]; then
+              echo "::notice::this job runs on the GitHub-hosted promotion runner (hosted-promotion-runner is set and the base is test, uat or main)"
+            else
+              echo "::error::this job is on a runner whose environment is '${RUNNER_ENVIRONMENT:-unknown}', not self-hosted: no GitHub-hosted runner may run this gate (check the caller's runner variables)"
+              exit 1
+            fi
           fi
+
+      - name: Note the job start (hosted minutes)
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: date +%s > "$RUNNER_TEMP/hosted-job-start"
 
       # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
       - name: Use job-owned NuGet locations
@@ -1669,6 +1865,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Record the runner minutes this job used (hosted only)
+        id: hosted-minutes
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        env:
+          JOB_KEY: ${{ matrix.shard.label }}
+        run: |
+          set -uo pipefail
+          now="$(date +%s)"; start="$(cat "$RUNNER_TEMP/hosted-job-start" 2>/dev/null || echo "$now")"
+          case "$start" in ''|*[!0-9]*) start="$now" ;; esac
+          secs=$((now - start)); [ "$secs" -ge 0 ] || secs=0
+          minutes=$(( (secs + 59) / 60 )); [ "$minutes" -ge 1 ] || minutes=1
+          safe="$(printf '%s' "$JOB_KEY" | tr -c 'A-Za-z0-9._-' '_')"
+          label="$(printf '%s' "$JOB_KEY" | tr -d '\t\r\n')"
+          mkdir -p "$RUNNER_TEMP/hosted-minutes"
+          printf '%s\t%s\n' "$label" "$minutes" > "$RUNNER_TEMP/hosted-minutes/$safe.tsv"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+          echo "$label used $minutes hosted runner minute(s)"
+
+      - name: Upload the runner minutes (hosted only)
+        if: ${{ always() && runner.environment == 'github-hosted' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-minutes-${{ github.run_attempt }}-${{ steps.hosted-minutes.outputs.safe }}
+          path: ${{ runner.temp }}/hosted-minutes/${{ steps.hosted-minutes.outputs.safe }}.tsv
+          if-no-files-found: warn
+          retention-days: 2
+
   # THE CHECK a ruleset requires (`<caller job> / ci`). It runs always: a required check that is skipped counts as passed.
   ci:
     name: ci
@@ -1735,3 +1958,57 @@ jobs:
           fi
           if [ "$bad" -ne 0 ]; then exit 1; fi
           echo "pass: gate $GATE, lane green${COUNT:+, $COUNT shard(s) green}"
+
+      # THE HOSTED MINUTES (ThruuAi/.github#32). Every hosted job writes its own minutes (job start to its last step, rounded up as hosted
+      # minutes are billed) to a small artifact named per attempt, so a re-run of failed jobs adds to the sum instead of replacing it. This
+      # step sums them and reports on the run's summary and as an annotation. It reads artifacts only: no token beyond `contents: read`,
+      # so an existing caller needs no new permission. It never changes the verdict (owner rule: no check fails a run for its duration).
+      - name: Receive the hosted minutes of every job
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: hosted-minutes-*
+          path: ${{ runner.temp }}/hosted-minutes
+          merge-multiple: true
+
+      - name: Hosted runner minutes (summed over every job and attempt)
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          HOSTED: ${{ needs.plan.outputs.hosted }}
+          ESTIMATE: ${{ needs.plan.outputs.estimate }}
+          BUDGET: ${{ needs.plan.outputs.budget }}
+          MINUTES_DIR: ${{ runner.temp }}/hosted-minutes
+        run: |
+          set -uo pipefail
+          total=0; count=0; rows=""
+          for f in "$MINUTES_DIR"/*.tsv; do
+            [ -f "$f" ] || continue
+            while IFS=$'\t' read -r label minutes; do
+              case "$minutes" in ''|*[!0-9]*) continue ;; esac
+              total=$((total + minutes)); count=$((count + 1)); rows="$rows| $label | $minutes |"$'\n'
+            done < "$f"
+          done
+          if [ "${HOSTED:-}" != "true" ] && [ "$count" -eq 0 ]; then
+            echo "no hosted runner minutes: every job of this run was self-hosted"
+            exit 0
+          fi
+          line="hosted runner minutes: $total across $count job record(s) (estimate ${ESTIMATE:-unknown}, budget ${BUDGET:-unknown})"
+          echo "$line"
+          echo "::notice::$line"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::the plan chose the hosted runner but no job recorded its minutes"
+          fi
+          case "${BUDGET:-}" in ''|*[!0-9.]*) ;; *)
+            if [ "$total" -gt "${BUDGET%.*}" ]; then echo "::warning::the run used $total hosted runner minutes, over the budget of $BUDGET"; fi ;;
+          esac
+          {
+            echo "### Hosted runner minutes"
+            echo
+            echo "$line"
+            echo
+            echo "| job | minutes |"
+            echo "| --- | --- |"
+            printf '%s' "$rows"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
