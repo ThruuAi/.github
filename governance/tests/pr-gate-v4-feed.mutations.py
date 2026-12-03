@@ -39,7 +39,7 @@ def in_job(job, anchor, replacement):
     def mutate(text):
         start = text.index(f'\n  {job}:\n')
         end = text.find('\n  # ', start + 1)
-        nxt = [i for i in (text.find('\n  ' + k + ':\n', start + 1) for k in ('feed', 'shard', 'shard-feed', 'ci', 'plan', 'lane')) if i > 0]
+        nxt = [i for i in (text.find('\n  ' + k + ':\n', start + 1) for k in ('feed', 'build', 'shard', 'shard-feed', 'ci', 'plan', 'lane')) if i > 0]
         stop = min(nxt + ([end] if end > 0 else []) or [len(text)])
         body = text[start:stop]
         if body.count(anchor) != 1:
@@ -64,12 +64,12 @@ MUTANTS = {
     'the feed accepts a path with ..': sub('case "/$1/" in */../*|*//*|*/./*) bad "\'$1\' has an empty, \'.\' or \'..\' segment" ;; esac\n', ''),
     'the feed accepts no data files': sub('[ -n "$DATA" ] || bad "feed-data-files names no file"\n', ''),
     'the feed runs the script from the pull request checkout': sub('bash "$RUNNER_TEMP/feed-tools/$TOOLS/$DOWNLOAD" "$RUNNER_TEMP/verified-feed"', 'bash "$GITHUB_WORKSPACE/candidate/$TOOLS/$DOWNLOAD" "$RUNNER_TEMP/verified-feed"'),
-    'the feed uploads nothing when the directory is empty': sub("          retention-days: 1\n          if-no-files-found: error\n", "          retention-days: 1\n          if-no-files-found: ignore\n"),
+    'the feed uploads nothing when the directory is empty': in_job('feed', "          retention-days: 1\n          if-no-files-found: error\n", "          retention-days: 1\n          if-no-files-found: ignore\n"),
     'the feed runs on a hosted label': in_job('feed', 'runs-on: ${{ fromJSON(inputs.runner-heavy) }}', 'runs-on: ubuntu-24.04'),
     'the feed runs for a dev pull request': sub("github.base_ref == 'uat') && inputs.shard-restore == 'artifact' }}", "github.base_ref == 'uat' || github.base_ref == 'dev') && inputs.shard-restore == 'artifact' }}"),
     'the feed runs in token mode too': sub("github.base_ref == 'uat') && inputs.shard-restore == 'artifact' }}", "github.base_ref == 'uat') }}"),
     # modes
-    'the token shard also runs in artifact mode': sub(" && inputs.shard-restore == 'token' }}", " }}"),
+    'the token shard also runs in artifact mode': sub(" && inputs.shard-restore == 'token' && (!inputs.build-once", " && (!inputs.build-once"),
     'the tokenless shard also runs in token mode': sub(" && needs.feed.result == 'success' && inputs.shard-restore == 'artifact' }}", " }}"),
     'the tokenless shard runs without a green feed': sub(" && needs.feed.result == 'success' && inputs.shard-restore == 'artifact' }}", " && inputs.shard-restore == 'artifact' }}"),
     'the tokenless shard does not wait for the feed': sub("    needs: [plan, feed]\n", "    needs: plan\n"),
@@ -86,7 +86,7 @@ MUTANTS = {
     'the artifact name is shared between runs': sub("          name: shard-feed-${{ github.run_id }}\n          overwrite: true\n          path: ${{ runner.temp }}/verified-feed\n          retention-days: 1\n", "          name: shard-feed\n          overwrite: true\n          path: ${{ runner.temp }}/verified-feed\n          retention-days: 1\n"),
     'the upload name holds the attempt, so a single shard re-run finds no artifact': sub("          name: shard-feed-${{ github.run_id }}\n          overwrite: true\n", "          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}\n          overwrite: true\n"),
     'the receive name holds the attempt, so a single shard re-run finds no artifact': in_job('shard-feed', "          name: shard-feed-${{ github.run_id }}\n", "          name: shard-feed-${{ github.run_id }}-${{ github.run_attempt }}\n"),
-    'a second run of the feed fails on the existing artifact': sub("          overwrite: true\n", ""),
+    'a second run of the feed fails on the existing artifact': in_job('feed', "          overwrite: true\n", ""),
     # drift between the two shard jobs
     'the tokenless shard builds differently': in_job('shard-feed', '-m:2 -p:IncludeSourceRevisionInInformationalVersion=false', '-m:8 -p:IncludeSourceRevisionInInformationalVersion=false'),
     'the tokenless shard loses its hosted refusal': in_job('shard-feed', 'if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ]; then', 'if false; then'),
@@ -98,8 +98,8 @@ MUTANTS = {
     'the verdict lets the token shards run in artifact mode': sub('[ "$SHARD" = skipped ] || problem "shard-restore is artifact and the token shards ran (shards=$SHARD)"\n', ''),
     'the verdict lets the feed run in token mode': sub('[ "$FEED" = skipped ] && [ "$SHARD_FEED" = skipped ] || problem "shard-restore is token and the feed job ran (feed=$FEED shards-feed=$SHARD_FEED)"\n', ''),
     'the verdict accepts an unknown mode': sub('''*) problem "shard-restore is '$MODE'" ;;''', '*) ;;'),
-    'the verdict does not wait for the tokenless shards': sub("    needs: [lane, plan, feed, shard, shard-feed]\n", "    needs: [lane, plan, feed, shard]\n"),
-    'the verdict is skipped when the feed fails': sub("    needs: [lane, plan, feed, shard, shard-feed]\n    if: ${{ always() }}\n", "    needs: [lane, plan, feed, shard, shard-feed]\n    if: ${{ success() }}\n"),
+    'the verdict does not wait for the tokenless shards': sub("    needs: [lane, plan, build, feed, shard, shard-feed]\n", "    needs: [lane, plan, build, feed, shard]\n"),
+    'the verdict is skipped when the feed fails': sub("    needs: [lane, plan, build, feed, shard, shard-feed]\n    if: ${{ always() }}\n", "    needs: [lane, plan, build, feed, shard, shard-feed]\n    if: ${{ success() }}\n"),
 }
 
 
