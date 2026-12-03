@@ -771,6 +771,7 @@ jobs:
           BUNDLE: ${{ inputs.bundle-script }}
         run: |
           set -euo pipefail
+          BUILD_ONCE="${BUILD_ONCE:-false}"; BUNDLE="${BUNDLE:-}"
           if [ "$BUILD_ONCE" = "true" ]; then
             [ "$MODE" = token ] || { echo "::error::build-once needs shard-restore 'token' (it is '$MODE'): the artifact pair builds in every shard"; exit 1; }
             [ -n "$BUNDLE" ] && [ "${#BUNDLE}" -le 200 ] && [[ $BUNDLE =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || { echo "::error::build-once needs bundle-script to be a plain repository-relative path (it is '$BUNDLE')"; exit 1; }
@@ -1700,7 +1701,7 @@ jobs:
           COUNT: ${{ needs.plan.outputs.count }}
         run: |
           set -uo pipefail
-          MODE="${MODE:-token}"; FEED="${FEED:-skipped}"; SHARD_FEED="${SHARD_FEED:-skipped}"; BUILD="${BUILD:-skipped}"
+          MODE="${MODE:-token}"; FEED="${FEED:-skipped}"; SHARD_FEED="${SHARD_FEED:-skipped}"; BUILD="${BUILD:-skipped}"; BUILD_ONCE="${BUILD_ONCE:-false}"
           echo "gate=$GATE mode=$MODE lane=$LANE plan=$PLAN build=$BUILD feed=$FEED shards=$SHARD shards-feed=$SHARD_FEED count=${COUNT:-none}"
           bad=0
           problem() { echo "::error::$1"; bad=1; }

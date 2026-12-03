@@ -105,8 +105,11 @@ class Shape(unittest.TestCase):
 
     def test_the_token_shard_runs_only_in_token_mode_and_keeps_its_restore(self):
         shard = self.jobs['shard']
-        self.assertEqual(shard['if'], "${{ needs.plan.result == 'success' && inputs.shard-restore == 'token' }}")
+        # build-once (omni237#7781) adds `!cancelled()`, a `build` dependency that only counts when the input is on, and nothing else.
+        self.assertEqual(shard['if'], "${{ !cancelled() && needs.plan.result == 'success' && inputs.shard-restore == 'token' && (!inputs.build-once || needs.build.result == 'success') }}")
+        self.assertEqual(shard['needs'], ['plan', 'build'])
         self.assertIn(TOKEN_NAME, str(self.step('shard', 'Restore')['env']))
+        self.assertEqual(self.step('shard', 'Restore')['if'], '${{ !inputs.build-once }}')
 
     def test_the_secret_is_named_by_three_steps_and_no_other(self):
         holders = {}
@@ -114,7 +117,7 @@ class Shape(unittest.TestCase):
             for s in body['steps']:
                 if TOKEN_NAME in json.dumps(s) or 'secrets.' in json.dumps(s):
                     holders.setdefault(job, []).append(s['name'])
-        self.assertEqual(holders, {'lane': ['Restore'], 'feed': [FEED_DOWNLOAD], 'shard': ['Restore']})
+        self.assertEqual(holders, {'lane': ['Restore'], 'build': ['Restore (solution)'], 'feed': [FEED_DOWNLOAD], 'shard': ['Restore']})
 
     def test_the_tokenless_shard_never_names_a_secret(self):
         body = job_text('shard-feed')
@@ -168,17 +171,38 @@ class Shape(unittest.TestCase):
             self.assertIn(needle, sf['if'])
         self.assertIs(sf['strategy']['fail-fast'], False)
 
+    @staticmethod
+    def without_build_once(step):
+        """The shard step as it is with build-once off: the `!inputs.build-once` guards removed, the Test step's `else` branch alone."""
+        step = json.loads(json.dumps(step))
+        cond = step.get('if')
+        if cond == '${{ !inputs.build-once }}':
+            del step['if']
+        elif isinstance(cond, str) and cond.endswith(' && !inputs.build-once'):
+            step['if'] = cond[:-len(' && !inputs.build-once')]
+        if step.get('id') == 'test':
+            step['env'].pop('BUILD_ONCE')
+            m = re.search(r'^if \[ "\$BUILD_ONCE" = "true" \]; then\n.*?^else\n(.*?)^fi\n', step['run'], re.S | re.M)
+            assert m, 'the Test step lost its build-once branch'
+            body = ''.join(line[2:] + '\n' for line in m.group(1).splitlines())
+            step['run'] = step['run'][:m.start()] + body + step['run'][m.end():]
+        return step
+
     def test_the_tokenless_shard_is_the_shard_job_except_its_restore(self):
         shard, sf = self.jobs['shard'], self.jobs['shard-feed']
         for key in set(shard) | set(sf):
             if key in ('needs', 'if', 'steps'):
                 continue
             self.assertEqual(shard.get(key), sf.get(key), f'job key {key} drifted')
+        # build-once (omni237#7781) is token mode only: the two steps that receive the bundle are not in `shard-feed`, the dev-cache
+        # and build steps carry `!inputs.build-once` in `shard`, and the Test step branches on BUILD_ONCE. Everything else is identical.
+        bo_steps = {'Receive the compiled test project (build-once)', 'Unpack it under this workspace (build-once)'}
         restore_like = {'Restore', 'Receive the verified feed', SF_TAKE, SF_BIND, SF_RESTORE}
-        a = [s for s in shard['steps'] if s['name'] not in restore_like]
+        a = [self.without_build_once(s) for s in shard['steps'] if s['name'] not in restore_like | bo_steps]
         b = [s for s in sf['steps'] if s['name'] not in restore_like]
+        self.assertEqual(len([s for s in shard['steps'] if s['name'] in bo_steps]), 2)
         self.assertEqual(a, b, 'a step of the shard job differs from the tokenless shard job')
-        order_a = [s['name'] for s in shard['steps']]
+        order_a = [s['name'] for s in shard['steps'] if s['name'] not in bo_steps]
         order_b = [s['name'] for s in sf['steps']]
         i, j = order_a.index('Restore'), order_b.index('Receive the verified feed')
         self.assertEqual(order_a[:i], order_b[:j])
@@ -191,7 +215,7 @@ class Shape(unittest.TestCase):
         self.assertNotIn(TOKEN_NAME, json.dumps(step))
 
     def test_the_verdict_needs_every_job(self):
-        self.assertEqual(sorted(self.jobs['ci']['needs']), ['feed', 'lane', 'plan', 'shard', 'shard-feed'])
+        self.assertEqual(sorted(self.jobs['ci']['needs']), ['build', 'feed', 'lane', 'plan', 'shard', 'shard-feed'])
         self.assertEqual(self.jobs['ci']['if'], '${{ always() }}')
 
 
