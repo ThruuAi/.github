@@ -1,0 +1,140 @@
+# Source policy as a native check (ThruuAi/.github#6, omni237#1238).
+#
+# The caller's OWN job carries the required context, so GitHub records it as a
+# job of the caller's pull_request run, on that run's suite and head SHA. The
+# older reusable workflow (.github/workflows/source-policy.yml) posted the
+# context through POST /check-runs; GitHub attaches such a check run to the
+# OLDEST github-actions suite on the SHA, so a workflow_dispatch run started a
+# few seconds before the pull_request event captured it, and the ruleset kept
+# reading `test-source-policy` as expected (thruu-sale#3211, 2026-12-10).
+#
+# A reusable workflow cannot carry the context natively: its jobs are named
+# "<caller job> / <called job>". A composite action runs inside the caller's
+# job, so the check is exactly the caller's job name. The caller names the job
+# after the base, and holds a fork or a draft under a name no ruleset requires:
+#
+#   jobs:
+#     policy:
+#       name: ${{ (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.draft) && 'held' || github.event.pull_request.base.ref }}-source-policy
+#       if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true
+#       runs-on: ...
+#       timeout-minutes: 5
+#       permissions:
+#         contents: read
+#       steps:
+#         - uses: ThruuAi/.github/.github/actions/source-policy@<sha of test>
+#           with:
+#             governance-ref: <the same sha>
+#
+# Why the name and not `if: base_ref == 'test'`: a skipped job still publishes
+# a check run under its name, and a required check that is skipped reads as
+# satisfied. Here a check named `test-source-policy` exists only when a run
+# judged a pull request whose base was test, so:
+#   - a pull request retargeted dev -> test (or test <-> main) has no check of
+#     the new name on its SHA until a run judges the new base (the caller does
+#     not listen to `edited`): the merge stays blocked, never a stale pass;
+#   - a fork or a draft is `held-source-policy` (skipped), so the required
+#     context stays expected: fail closed, and a fork never reaches a
+#     self-hosted runner.
+#
+# The pin: the runner unpacks this action at
+# <runner>/_actions/<owner>/<repo>/<ref>/.github/actions/source-policy, which
+# is the only record of the commit a composite runs from (github.action_ref is
+# not reliable inside a composite). That path must name ThruuAi/.github and a
+# full SHA equal to governance-ref, and that commit must be on ThruuAi/.github
+# test; the verify-pin block is the one every governance workflow runs. The
+# policy itself is governance/source-policy.js of the same unpacked commit.
+# Tests: governance/tests/source-policy-action.test.js.
+name: Source policy
+description: Fails the calling job unless the pull request's head may enter its base (DELIVERY 9.1).
+
+inputs:
+  governance-ref:
+    description: Commit SHA of ThruuAi/.github this action is pinned to (the same SHA as in uses:), on its test branch.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Verify the pin
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        GOVERNANCE_REF: ${{ inputs.governance-ref }}
+      with:
+        script: |
+          // The unpacked action path names the repository and commit it runs from.
+          const parts = (process.env.ACTION_DIR || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/');
+          const at = parts.length - 7;
+          const tail = parts.slice(at + 4).join('/');
+          const self = at >= 0 && parts[at] === '_actions' && tail === '.github/actions/source-policy'
+            ? { SELF_REPOSITORY: `${parts[at + 1]}/${parts[at + 2]}`, SELF_SHA: parts[at + 3] }
+            : { SELF_REPOSITORY: '', SELF_SHA: '' };
+          // BEGIN verify-pin: the same in every job; governance/tests/pr-governance.test.js runs the pr-governance.yml copies.
+          async function verifyPin({ github, env }) {
+            const self = env.SELF_SHA || '';
+            const ref = env.GOVERNANCE_REF || '';
+            if ((env.SELF_REPOSITORY || '').toLowerCase() !== 'thruuai/.github') {
+              return `This workflow is running from ${env.SELF_REPOSITORY || 'an unknown repository'}, not ThruuAi/.github.`;
+            }
+            if (!/^[0-9a-f]{40}$/.test(self)) {
+              return 'GitHub did not report the commit this workflow runs from (job.workflow_sha), so the pin cannot be checked.';
+            }
+            if (ref !== self) {
+              return `governance-ref is "${ref}", but uses: pins ${self}. Set both to the same merged commit of ThruuAi/.github.`;
+            }
+            // test is read as a branch, then compared by its sha: the bare
+            // name "test" in a compare could resolve to a tag of that name.
+            let tip;
+            try {
+              const { data: branch } = await github.rest.repos.getBranch({ owner: 'ThruuAi', repo: '.github', branch: 'test' });
+              tip = branch && branch.commit && branch.commit.sha;
+            } catch (error) {
+              return `Could not read ThruuAi/.github test (HTTP ${error.status || '?'}), so the pin cannot be checked.`;
+            }
+            if (!/^[0-9a-f]{40}$/.test(tip || '')) {
+              return 'GitHub returned no commit for ThruuAi/.github test, so the pin cannot be checked.';
+            }
+            let status;
+            try {
+              ({ data: { status } } = await github.rest.repos.compareCommitsWithBasehead({
+                owner: 'ThruuAi', repo: '.github', basehead: `${tip}...${self}`, per_page: 1 }));
+            } catch (error) {
+              return `Could not compare ${self} with ThruuAi/.github test (HTTP ${error.status || '?'}).`;
+            }
+            if (status !== 'identical' && status !== 'behind') {
+              return `${self} is not on ThruuAi/.github test (GitHub compares it as "${status}"). Pin a merged commit of test, never a pull request branch or a fork.`;
+            }
+            return '';
+          }
+          // END verify-pin
+          const problem = self.SELF_REPOSITORY
+            ? await verifyPin({ github, env: { ...process.env, ...self } })
+            : `This action is not running from an unpacked ThruuAi/.github commit (${process.env.ACTION_DIR || 'no action path'}), so the pin cannot be checked.`;
+          if (problem) core.setFailed(problem);
+
+    - name: Judge the source branch
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+      with:
+        script: |
+          const path = require('path');
+          const lib = require(path.join(process.env.ACTION_DIR, '..', '..', '..', 'governance', 'source-policy.js'));
+          const pr = context.payload.pull_request || {};
+          // GitHub's own identities, null included (a deleted fork): never inferred from a branch name.
+          const fullName = (repo) => (repo && repo.full_name) ? repo.full_name : null;
+          const verdict = lib.evaluate({
+            baseRef: (pr.base && pr.base.ref) || '',
+            headRef: (pr.head && pr.head.ref) || '',
+            eventName: context.eventName,
+            repository: `${context.repo.owner}/${context.repo.repo}`,
+            baseRepo: fullName(pr.base && pr.base.repo),
+            headRepo: fullName(pr.head && pr.head.repo),
+          });
+          // The caller names its job "<base>-source-policy"; an unknown base has no such policy.
+          const expected = `${(pr.base && pr.base.ref) || ''}-source-policy`;
+          await core.summary.addHeading(expected).addRaw(verdict.message).write();
+          if (verdict.name !== expected) core.setFailed(`No source policy for base "${(pr.base && pr.base.ref) || ''}": ${verdict.message}`);
+          else if (!verdict.ok) core.setFailed(verdict.message);
+          else core.info(verdict.message);
