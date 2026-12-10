@@ -25,6 +25,8 @@ const EXPECT = {
   'issue-link-publish.yml': { pins: 1, checkouts: 1 },
   'pr-governance.yml': { pins: 2, checkouts: 2 },
   'source-policy.yml': { pins: 1, checkouts: 1 },
+  // The composite that replaced source-policy.yml's API-posted check (ThruuAi/.github#6); it runs its own commit's policy, no checkout.
+  '../actions/source-policy/action.yml': { pins: 1, checkouts: 0 },
 };
 
 let failed = 0;
@@ -79,14 +81,14 @@ for (const name of Object.keys(EXPECT)) {
   ok(`${name}: every pin anchor is ThruuAi/.github test`, problems.length === 0, problems.join('; '));
 }
 
-// The three workflows carry the same verify-pin block, character for character.
+// The workflows and the action carry the same verify-pin block, character for character.
 const block = (t) => {
   const m = t.match(/\/\/ BEGIN verify-pin[^\n]*\n([\s\S]*?)\n[ \t]*\/\/ END verify-pin/);
   return m ? m[1].split('\n').map((l) => l.trim()).join('\n') : null;
 };
 const blocks = Object.fromEntries(Object.keys(EXPECT).map((n) => [n, block(sources[n])]));
 ok('the verify-pin block is present in every workflow', Object.values(blocks).every((b) => b), JSON.stringify(Object.entries(blocks).map(([k, v]) => [k, v === null])));
-ok('the verify-pin block is identical across the three workflows', new Set(Object.values(blocks)).size === 1);
+ok('the verify-pin block is identical across the workflows and the action', new Set(Object.values(blocks)).size === 1);
 
 // ------------------------------------------------ mutation proof -----------
 // Each mutant rewrites ONE occurrence of an anchor; analyse() must report it.

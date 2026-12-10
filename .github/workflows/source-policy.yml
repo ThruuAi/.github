@@ -1,3 +1,10 @@
+# DEPRECATED (ThruuAi/.github#6): use .github/actions/source-policy instead.
+# The check run this workflow posts through the Checks API is attached by
+# GitHub to the OLDEST github-actions suite on the SHA; a workflow_dispatch run
+# started just before the pull_request event captures it and the ruleset keeps
+# the context expected (thruu-sale#3211). Kept only for callers still pinned to
+# it by SHA; new callers use the composite action.
+#
 # Source policy — DELIVERY §9.1, the dev -> test -> main model.
 #
 # Publishes a check run named exactly `test-source-policy` (a pull request into
