@@ -26,6 +26,10 @@ What is pinned:
     is RUN for the round-robin assignment, the refusal of a hosted or non-self-hosted shard runner, a missing or malformed
     `shard-runners`, and the `max-shards` cap; the compiled-output cache key adds the architecture off X64 only.
 
+  * UNIT ONCE and the FLAKE POLICY (ThruuAi/omni237#10761, #10799), both opt-in: the lane's selection, build and restore are RUN with
+    `lane-unit-tests: false`, the plan is RUN without the whole-project unit shard (red), and both shard steps are RUN with a fake
+    `dotnet` and a fake caller script for every exit: retried only on exit 1 with a TRX and only when the policy is on.
+
     python3 governance/tests/pr-gate-v4.test.py
 
 PR_GATE_V4_WORKFLOW overrides the workflow path (the mutation runner uses it). Needs PyYAML and bash.
@@ -444,6 +448,167 @@ mkdir -p "$out"; printf '<TestRun><ResultSummary><Counters total="{total}" execu
     def test_the_label_becomes_a_safe_file_name(self):
         done = self.run_test(3, label='E2E / 1 (a b)')
         self.assertEqual(done.returncode, 1, 'the fake writes Shard_1.trx, so a different safe name finds no TRX and fails')
+
+
+FLAKE_SCRIPT = '''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$CALLS"
+case "$1" in
+  filter) [ -z "${REFUSE_FILTER:-}" ] || exit 1; printf '%s\\n' "($2)&(FullyQualifiedName!=A.B.C)" ;;
+  retry) exit "${RETRY_RC:-0}" ;;
+  *) exit 9 ;;
+esac
+'''
+
+
+class ShardFlakePolicy(Scratch):
+    """Both shard jobs hold the same step; each case runs both."""
+
+    def go(self, job, policy, rc, trx=True, total=3, **env):
+        shutil.rmtree(os.path.join(self.temp, 'trx'), ignore_errors=True)
+        bindir = os.path.join(self.root, 'bin'); os.makedirs(bindir, exist_ok=True)
+        path = os.path.join(bindir, 'dotnet')
+        write = f'printf \'<Counters total="{total}"/>\' > "$out/Shard_1.trx"' if trx else 'true'
+        with open(path, 'w') as handle:
+            handle.write(f'''#!/usr/bin/env bash
+echo "$*" > "{self.root}/dotnet-args"
+out=""; while [ $# -gt 0 ]; do case "$1" in --results-directory) out="$2"; shift;; esac; shift; done
+{write}
+echo "the test output"
+exit {rc}
+''')
+        os.chmod(path, 0o755)
+        self.calls = os.path.join(self.root, 'calls'); open(self.calls, 'w').close()
+        with open(os.path.join(self.work, 'flakes.sh'), 'w') as handle:
+            handle.write(FLAKE_SCRIPT)
+        done = self.run_step(job, TEST, PATH=bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin'), LABEL='Shard 1', PROJECT='src/T/T.csproj',
+                             FILTER='X', HANG='20m', BUILD_ONCE='false', FLAKE_POLICY=policy, FLAKE_SCRIPT='flakes.sh', CALLS=self.calls, **env)
+        with open(self.calls) as handle:
+            return done, handle.read().splitlines()
+
+    def each(self):
+        for job in ('shard', 'shard-feed'):
+            with self.subTest(job=job):
+                yield job
+
+    def test_off_never_calls_the_script_and_a_failure_keeps_its_exit_status(self):
+        for job in self.each():
+            for rc in (1, 134):
+                done, calls = self.go(job, 'off', rc)
+                self.assertEqual((done.returncode, calls), (rc, []), done.stdout)
+            self.assertEqual(self.go(job, 'off', 0)[0].returncode, 0)
+
+    def test_on_a_green_run_is_filtered_and_not_retried(self):
+        for job in self.each():
+            done, calls = self.go(job, 'deny-list-aware', 0)
+            self.assertEqual((done.returncode, calls), (0, ['filter X']), done.stdout + done.stderr)
+            with open(os.path.join(self.root, 'dotnet-args')) as handle:
+                self.assertIn('--filter (X)&(FullyQualifiedName!=A.B.C)', handle.read())
+            self.assertIn('the test output', done.stdout, 'the output still reaches the job log')
+
+    def test_on_a_refused_quarantine_fails_the_shard_before_a_test_runs(self):
+        for job in self.each():
+            if os.path.exists(os.path.join(self.root, 'dotnet-args')):
+                os.remove(os.path.join(self.root, 'dotnet-args'))
+            done, _ = self.go(job, 'deny-list-aware', 0, REFUSE_FILTER='1')
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn('no test ran', done.stdout)
+            self.assertFalse(os.path.exists(os.path.join(self.root, 'dotnet-args')))
+
+    def test_on_exit_1_is_retried_once_and_the_script_decides(self):
+        for job in self.each():
+            done, calls = self.go(job, 'deny-list-aware', 1)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual([c.split()[0] for c in calls], ['filter', 'retry'])
+            self.assertIn('--project src/T/T.csproj --trx', calls[1])
+            self.assertIn('::warning::Shard Shard 1 is green on a retry', done.stdout)
+            done, _ = self.go(job, 'deny-list-aware', 1, RETRY_RC='1')
+            self.assertEqual(done.returncode, 1, 'a refused or failed retry keeps the shard red')
+
+    def test_on_a_crash_a_missing_trx_or_any_other_exit_is_red_without_a_retry(self):
+        for job in self.each():
+            for rc, trx in ((134, True), (2, True), (124, True), (1, False)):
+                done, calls = self.go(job, 'deny-list-aware', rc, trx=trx)
+                self.assertEqual((done.returncode, len(calls)), (rc, 1), done.stdout)
+
+    def test_on_a_shard_whose_tests_are_all_filtered_out_is_still_red(self):
+        for job in self.each():
+            done, _ = self.go(job, 'deny-list-aware', 0, total=0)
+            self.assertNotEqual(done.returncode, 0)
+
+    def test_the_evidence_is_uploaded_green_or_red_and_only_with_the_policy_on(self):
+        for job in self.each():
+            (step,) = [s for s in load()['jobs'][job]['steps'] if s.get('name') == 'Upload the flake policy evidence']
+            self.assertEqual(step['if'], "${{ always() && inputs.shard-flake-policy == 'deny-list-aware' }}")
+            self.assertIn('${{ github.run_attempt }}', step['with']['name'])
+
+    def test_the_policy_is_off_by_default_and_the_plan_refuses_any_other_word(self):
+        inputs = load().get('on', load().get(True))['workflow_call']['inputs']
+        self.assertEqual((inputs['shard-flake-policy']['default'], inputs['shard-flake-script']['default']), ('off', ''))
+        open(os.path.join(self.work, 'f.sh'), 'w').close()
+
+        def plan(policy, script='f.sh'):
+            return self.run_step('plan', 'Check the shard restore mode', MODE='token', TOOLS='', DOWNLOAD='', REBIND='', DATA='',
+                                 FLAKE_POLICY=policy, FLAKE_SCRIPT=script).returncode
+        self.assertEqual((plan('off', ''), plan('deny-list-aware')), (0, 0))
+        for policy, script in (('', 'f.sh'), ('on', 'f.sh'), ('OFF', 'f.sh'), ('invalid', 'f.sh'), ('deny-list-aware', ''),
+                               ('deny-list-aware', 'missing.sh'), ('deny-list-aware', '../f.sh'), ('deny-list-aware', 'a b')):
+            with self.subTest(policy=policy, script=script):
+                self.assertNotEqual(plan(policy, script), 0)
+
+
+class UnitOnce(Scratch):
+    def select(self, gate, lane_unit):
+        path = os.path.join(self.temp, 'out')
+        if os.path.exists(path):
+            os.remove(path)
+        done = self.run_step('lane', 'Select tests', GATE=gate, LANE_UNIT=lane_unit, SELECTOR='', IGNORE_REGEX='')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(path) as handle:
+            return dict(line.split('=', 1) for line in handle.read().splitlines())
+
+    def test_the_default_is_the_old_lane(self):
+        inputs = load().get('on', load().get(True))['workflow_call']['inputs']
+        self.assertIs(inputs['lane-unit-tests']['default'], True)
+        self.assertEqual(self.select('test', 'true'), {'scope': 'all', 'unit_mode': 'all', 'unit_filter': '', 'rls': 'true'})
+
+    def test_off_the_dev_gate_the_lane_leaves_the_unit_tests_and_keeps_the_rls_slice(self):
+        for gate in ('test', 'uat'):
+            out = self.select(gate, 'false')
+            self.assertEqual((out['unit_mode'], out['rls'], out['unit_in_shards']), ('none', 'true', 'true'))
+
+    def test_the_dev_gate_ignores_the_input_because_it_has_no_shard(self):
+        self.assertEqual(self.select('dev', 'false')['unit_mode'], 'all')
+
+    def test_the_lane_restores_and_builds_the_integration_projects_only(self):
+        bindir = os.path.join(self.root, 'bin'); os.makedirs(bindir)
+        # `mapfile` needs bash 4; the runner has it, and a Mac's /bin/bash does not, so the first bash of PATH is used
+        with open(os.path.join(bindir, 'dotnet'), 'w') as handle:
+            handle.write(f'#!/usr/bin/env bash\necho "$1 $2" >> "{self.root}/built"\n')
+        os.chmod(os.path.join(bindir, 'dotnet'), 0o755)
+        for name in ('Restore', 'Build (Release)'):
+            for in_shards, expected in (('true', ['I.csproj']), ('', ['U.csproj', 'I.csproj'])):
+                with self.subTest(step=name, in_shards=in_shards):
+                    open(os.path.join(self.root, 'built'), 'w').close()
+                    done = self.run_step('lane', name, PATH=bindir + ':' + os.environ['PATH'], SOLUTION='S.sln', MSBUILD_ARGS='', INCREMENTAL='true',
+                                         UNIT_PROJECTS='U.csproj', INTEGRATION_PROJECTS='I.csproj', RLS='true', UNIT_IN_SHARDS=in_shards)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    with open(os.path.join(self.root, 'built')) as handle:
+                        self.assertEqual([line.split()[1] for line in handle], expected)
+
+    def plan(self, shards, units='u/U.csproj', lane_unit='false'):
+        return self.run_step('plan', PLAN, BASE='test', COMMAND_TEST=f"printf '%s' '{json.dumps(shards)}'", COMMAND_UAT='', SHARD_RUNNERS=TWO,
+                             MAX_SHARDS='0', BUILD_ONCE='false', LANE_UNIT=lane_unit, UNIT_PROJECTS=units)
+
+    def test_the_plan_is_red_unless_every_unit_project_has_a_whole_shard(self):
+        whole = {'label': 'Unit', 'project': 'u/U.csproj', 'filter': ''}
+        other = {'label': 'I', 'project': 'i/I.csproj', 'filter': ''}
+        self.assertEqual(self.plan([whole, other]).returncode, 0)
+        for shards, units in (([other], 'u/U.csproj'), ([{**whole, 'filter': 'FullyQualifiedName~A'}, other], 'u/U.csproj'),
+                              ([whole], 'u/U.csproj\nv/V.csproj'), ([whole], '')):
+            with self.subTest(shards=shards, units=units):
+                done = self.plan(shards, units)
+                self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.plan([other], lane_unit='true').returncode, 0, 'with the lane running them the matrix owes nothing')
 
 
 class SelfHostedOnly(Shape):

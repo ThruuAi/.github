@@ -41,7 +41,19 @@
 #
 # Deliberately NOT here: a timeout or a failing check that enforces a duration (owner rule, 2026-11-12: the times are
 # design targets reached by splitting and moving work, never by cutting a run short; the safety `timeout-minutes` stay),
-# a custom trust gate, a budget, a load factor, a retry loop, a `workflow_run` fan-out. A red test is red.
+# a custom trust gate, a budget, a load factor, a `workflow_run` fan-out. A red test is red, unless the caller opted into a flake policy.
+#
+# FLAKE POLICY OF THE SHARDS (ThruuAi/omni237#10799, owner decision 2026-12-22; opt-in, `shard-flake-policy: off` by default). With
+# `deny-list-aware` a shard asks the CALLER'S script (`shard-flake-script`) two things and holds no policy of its own:
+#   * `filter <filter>` before the tests: the filter with the caller's quarantined tests left out. A script that fails (an expired or
+#     malformed quarantine row) fails the shard: a bad registry never widens silently;
+#   * `retry ...` after a run that exited exactly 1 and left a TRX: the script decides, by its deny-list, whether the failed tests may run
+#     once more, and the shard is green only when it exits 0. Any other exit of the tests (a crash, a hang, a usage error) is red at once.
+# The lane (static checks, unit tests, RLS slice) is never retried. What was retried or left out is uploaded per shard, green or red.
+#
+# UNIT ONCE (ThruuAi/omni237#10761). `lane-unit-tests: false` stops the lane from restoring, building and running `unit-projects` on a
+# test, main or uat pull request, where the shard matrix runs them. The plan proves it: it fails unless every unit project has a shard with an
+# EMPTY filter, so the unit tests cannot be dropped by a changed matrix. The dev gate ignores the input: there the lane is the only place.
 #
 # Everything the v2 header says about job-private NuGet folders, `global-json-sdk` and `static-checks-background` holds
 # unchanged for the lane and for the shards.
@@ -293,6 +305,28 @@ on:
         type: string
         required: false
         default: ""
+      lane-unit-tests:
+        description: >-
+          Whether the lane runs `unit-projects` on a test, main or uat pull request. `false` leaves them to the shard matrix, and `plan`
+          fails unless every unit project has a shard with an empty filter (the whole project). Ignored on the dev gate. Default true.
+        type: boolean
+        required: false
+        default: true
+      shard-flake-policy:
+        description: >-
+          `off` (the default: a failed test fails its shard) or `deny-list-aware`: quarantined tests are left out of the shards and a failed
+          test may be retried once, as the caller's `shard-flake-script` decides. Any other value fails `plan`.
+        type: string
+        required: false
+        default: "off"
+      shard-flake-script:
+        description: >-
+          With `shard-flake-policy: deny-list-aware`. Repository-relative path of the caller's script, run with bash from the checkout the
+          shard tests: `filter <filter>` prints the effective filter, `retry --project --trx --log --results-dir --name --evidence-dir`
+          exits 0 only when every failed test passed on its one retry. It holds no secret.
+        type: string
+        required: false
+        default: ""
       hosted-promotion-runner:
         description: >-
           Opt-in (owner decision 2026-12-03, ThruuAi/.github#32). A single GitHub-hosted runner label. When set, a pull request
@@ -489,9 +523,16 @@ jobs:
         env:
           SELECTOR: ${{ inputs.selector }}
           IGNORE_REGEX: ${{ inputs.docs-only-regex }}
+          LANE_UNIT: ${{ inputs.lane-unit-tests }}
         run: |
           set -uo pipefail
           all() { { echo "scope=all"; echo "unit_mode=all"; echo "unit_filter="; echo "rls=true"; } >> "$GITHUB_OUTPUT"; echo "selection: $1; running everything"; }
+          # Off the dev gate the unit projects may belong to the shard matrix (`plan` proves each has its whole-project shard).
+          if [ "$GATE" != dev ] && [ "${LANE_UNIT:-true}" = "false" ]; then
+            { echo "scope=all"; echo "unit_mode=none"; echo "unit_filter="; echo "rls=true"; echo "unit_in_shards=true"; } >> "$GITHUB_OUTPUT"
+            echo "selection: the $GATE gate runs the unit projects in the shard matrix; the lane runs everything else"
+            exit 0
+          fi
           if [ "$GATE" != dev ]; then all "the $GATE gate runs everything"; exit 0; fi
           if [ -z "$SELECTOR" ]; then all "no selector configured"; exit 0; fi
           if ! git rev-parse -q --verify 'HEAD^2' >/dev/null; then all "not a merge checkout"; exit 0; fi
@@ -620,9 +661,11 @@ jobs:
           UNIT_PROJECTS: ${{ inputs.unit-projects }}
           INTEGRATION_PROJECTS: ${{ inputs.integration-projects }}
           RLS: ${{ steps.select.outputs.rls }}
+          UNIT_IN_SHARDS: ${{ steps.select.outputs.unit_in_shards }}
         run: |
           set -euo pipefail
           read -r -a extra <<< "$MSBUILD_ARGS"
+          if [ "${UNIT_IN_SHARDS:-}" = "true" ]; then UNIT_PROJECTS=""; fi
           words() { printf '%s\n' "$1" | tr -s ' \t' '\n' | sed '/^$/d'; }
           if [ "$INCREMENTAL" = "true" ]; then
             # the same predicate as the test step: anything but an explicit `false` builds what the slice needs
@@ -646,9 +689,11 @@ jobs:
           UNIT_PROJECTS: ${{ inputs.unit-projects }}
           INTEGRATION_PROJECTS: ${{ inputs.integration-projects }}
           RLS: ${{ steps.select.outputs.rls }}
+          UNIT_IN_SHARDS: ${{ steps.select.outputs.unit_in_shards }}
         run: |
           set -euo pipefail
           read -r -a extra <<< "$MSBUILD_ARGS"
+          if [ "${UNIT_IN_SHARDS:-}" = "true" ]; then UNIT_PROJECTS=""; fi
           words() { printf '%s\n' "$1" | tr -s ' \t' '\n' | sed '/^$/d'; }
           flags=()
           targets=("$SOLUTION")
@@ -836,9 +881,20 @@ jobs:
           DATA: ${{ inputs.feed-data-files }}
           BUILD_ONCE: ${{ inputs.build-once }}
           BUNDLE: ${{ inputs.bundle-script }}
+          FLAKE_POLICY: ${{ inputs.shard-flake-policy }}
+          FLAKE_SCRIPT: ${{ inputs.shard-flake-script }}
         run: |
           set -euo pipefail
-          BUILD_ONCE="${BUILD_ONCE:-false}"; BUNDLE="${BUNDLE:-}"
+          BUILD_ONCE="${BUILD_ONCE:-false}"; BUNDLE="${BUNDLE:-}"; FLAKE_POLICY="${FLAKE_POLICY-off}"; FLAKE_SCRIPT="${FLAKE_SCRIPT:-}"
+          case "$FLAKE_POLICY" in
+            off) ;;
+            deny-list-aware)
+              [ -n "$FLAKE_SCRIPT" ] && [ "${#FLAKE_SCRIPT}" -le 200 ] && [[ $FLAKE_SCRIPT =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || { echo "::error::shard-flake-policy needs shard-flake-script to be a plain repository-relative path (it is '$FLAKE_SCRIPT')"; exit 1; }
+              case "/$FLAKE_SCRIPT/" in */../*|*//*|*/./*) echo "::error::shard-flake-script '$FLAKE_SCRIPT' has an empty, '.' or '..' segment"; exit 1 ;; esac
+              [ -f "$FLAKE_SCRIPT" ] || { echo "::error::shard-flake-script '$FLAKE_SCRIPT' is not a file of this checkout"; exit 1; }
+              ;;
+            *) echo "::error::shard-flake-policy is '$FLAKE_POLICY': it must be 'off' or 'deny-list-aware'"; exit 1 ;;
+          esac
           if [ "$BUILD_ONCE" = "true" ]; then
             [ "$MODE" = token ] || { echo "::error::build-once needs shard-restore 'token' (it is '$MODE'): the artifact pair builds in every shard"; exit 1; }
             [ -n "$BUNDLE" ] && [ "${#BUNDLE}" -le 200 ] && [[ $BUNDLE =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || { echo "::error::build-once needs bundle-script to be a plain repository-relative path (it is '$BUNDLE')"; exit 1; }
@@ -865,6 +921,8 @@ jobs:
           HOSTED_BUDGET: ${{ inputs.hosted-promotion-budget-minutes }}
           LANE_MINUTES: ${{ inputs.timeout-minutes }}
           SHARD_MINUTES: ${{ inputs.shard-timeout-minutes }}
+          LANE_UNIT: ${{ inputs.lane-unit-tests }}
+          UNIT_PROJECTS: ${{ inputs.unit-projects }}
         run: |
           set -euo pipefail
           command="$COMMAND_TEST"; [ "$BASE" = uat ] && command="$COMMAND_UAT"
@@ -891,6 +949,13 @@ jobs:
               if "minutes" in m:
                   ok = isinstance(m["minutes"], (int, float)) and not isinstance(m["minutes"], bool) and 0 <= m["minutes"] < 100000
                   assert ok, f"bad shard {m!r}: minutes must be a number of runner-minutes, 0 or more"
+          # The lane left the unit tests to this matrix: every unit project owes a shard that runs ALL of it.
+          if os.environ.get("LANE_UNIT", "true") == "false":
+              units = os.environ.get("UNIT_PROJECTS", "").split()
+              assert units, "lane-unit-tests is false and unit-projects names no project"
+              whole = {m["project"] for m in matrix if not m["filter"]}
+              missing = [u for u in units if u not in whole]
+              assert not missing, f"lane-unit-tests is false and no shard runs the whole of {missing}: those unit tests would run nowhere"
           cap = int(os.environ["MAX_SHARDS"] or 0)
           assert cap >= 0, f"max-shards is negative ({cap})"
           assert not cap or len(matrix) <= cap, f"the plan has {len(matrix)} shards, over the cap of {cap} (max-shards)"
@@ -1539,6 +1604,8 @@ jobs:
           PROJECT: ${{ matrix.shard.project }}
           FILTER: ${{ matrix.shard.filter }}
           HANG: ${{ inputs.hang-timeout }}
+          FLAKE_POLICY: ${{ inputs.shard-flake-policy }}
+          FLAKE_SCRIPT: ${{ inputs.shard-flake-script }}
           BUILD_ONCE: ${{ inputs.build-once }}
         run: |
           set -euo pipefail
@@ -1546,7 +1613,12 @@ jobs:
           echo "safe=$safe" >> "$GITHUB_OUTPUT"
           out="$RUNNER_TEMP/trx"
           mkdir -p "$out"
-          args=()
+          log="$out/$safe.log"; evidence="$RUNNER_TEMP/shard-flakes"; mkdir -p "$evidence"
+          # The caller's quarantine: a script that fails here fails the shard before a test runs.
+          if [ "${FLAKE_POLICY:-off}" = "deny-list-aware" ]; then
+            FILTER="$(FLAKE_EVIDENCE_DIR="$evidence" bash "$FLAKE_SCRIPT" filter "$FILTER")" || { echo "::error::Shard $LABEL: the flake policy script refused the quarantine; no test ran."; exit 1; }
+          fi
+          args=(); rc=0
           [ -n "$FILTER" ] && args+=(--filter "$FILTER")
           if [ "$BUILD_ONCE" = "true" ]; then
             # The assembly, not the project: it needs no project.assets.json and no generated props, which name the build machine's
@@ -1557,12 +1629,19 @@ jobs:
             dotnet test "$dll" --nologo "${args[@]}" \
               --blame-hang --blame-hang-timeout "$HANG" --blame-hang-dump-type mini \
               --logger "trx;LogFileName=$safe.trx" --logger "console;verbosity=normal" \
-              --results-directory "$out"
+              --results-directory "$out" 2>&1 | tee "$log" || rc=$?
           else
+            dll="$PROJECT"
             dotnet test "$PROJECT" --no-build --no-restore -c Release --nologo "${args[@]}" \
               --blame-hang --blame-hang-timeout "$HANG" --blame-hang-dump-type mini \
               --logger "trx;LogFileName=$safe.trx" --logger "console;verbosity=normal" \
-              --results-directory "$out"
+              --results-directory "$out" 2>&1 | tee "$log" || rc=$?
+          fi
+          if [ "$rc" -ne 0 ]; then
+            # Exactly 1 is "tests failed"; anything else (a crash, a hang, a usage error) is never retried.
+            if [ "${FLAKE_POLICY:-off}" != "deny-list-aware" ] || [ "$rc" -ne 1 ] || [ ! -f "$out/$safe.trx" ]; then exit "$rc"; fi
+            bash "$FLAKE_SCRIPT" retry --project "$dll" --trx "$out/$safe.trx" --log "$log" --results-dir "$out" --name "$safe" --evidence-dir "$evidence" || exit 1
+            echo "::warning::Shard $LABEL is green on a retry: every failed test passed the one time it ran again (listed above as FLAKY)."
           fi
           total="$(grep -o '<Counters total="[0-9]*"' "$out/$safe.trx" | head -n1 | grep -o '[0-9]*' || echo 0)"
           echo "Shard $LABEL ran $total test(s)."
@@ -1570,6 +1649,16 @@ jobs:
             echo "::error::Shard $LABEL selected no tests (project $PROJECT, filter '$FILTER')."
             exit 1
           fi
+
+      # Green or red: what the flake policy left out or retried, so a retried pass is never a silent one.
+      - name: Upload the flake policy evidence
+        if: ${{ always() && inputs.shard-flake-policy == 'deny-list-aware' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shard-flakes-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.test.outputs.safe || 'shard' }}
+          path: ${{ runner.temp }}/shard-flakes/**
+          if-no-files-found: ignore
+          retention-days: 10
 
       - name: Upload test results (failure only)
         if: failure()
@@ -1837,24 +1926,48 @@ jobs:
           PROJECT: ${{ matrix.shard.project }}
           FILTER: ${{ matrix.shard.filter }}
           HANG: ${{ inputs.hang-timeout }}
+          FLAKE_POLICY: ${{ inputs.shard-flake-policy }}
+          FLAKE_SCRIPT: ${{ inputs.shard-flake-script }}
         run: |
           set -euo pipefail
           safe="${LABEL//[^A-Za-z0-9._-]/_}"
           echo "safe=$safe" >> "$GITHUB_OUTPUT"
           out="$RUNNER_TEMP/trx"
           mkdir -p "$out"
-          args=()
+          log="$out/$safe.log"; evidence="$RUNNER_TEMP/shard-flakes"; mkdir -p "$evidence"
+          # The caller's quarantine: a script that fails here fails the shard before a test runs.
+          if [ "${FLAKE_POLICY:-off}" = "deny-list-aware" ]; then
+            FILTER="$(FLAKE_EVIDENCE_DIR="$evidence" bash "$FLAKE_SCRIPT" filter "$FILTER")" || { echo "::error::Shard $LABEL: the flake policy script refused the quarantine; no test ran."; exit 1; }
+          fi
+          args=(); rc=0
           [ -n "$FILTER" ] && args+=(--filter "$FILTER")
+          dll="$PROJECT"
           dotnet test "$PROJECT" --no-build --no-restore -c Release --nologo "${args[@]}" \
             --blame-hang --blame-hang-timeout "$HANG" --blame-hang-dump-type mini \
             --logger "trx;LogFileName=$safe.trx" --logger "console;verbosity=normal" \
-            --results-directory "$out"
+            --results-directory "$out" 2>&1 | tee "$log" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # Exactly 1 is "tests failed"; anything else (a crash, a hang, a usage error) is never retried.
+            if [ "${FLAKE_POLICY:-off}" != "deny-list-aware" ] || [ "$rc" -ne 1 ] || [ ! -f "$out/$safe.trx" ]; then exit "$rc"; fi
+            bash "$FLAKE_SCRIPT" retry --project "$dll" --trx "$out/$safe.trx" --log "$log" --results-dir "$out" --name "$safe" --evidence-dir "$evidence" || exit 1
+            echo "::warning::Shard $LABEL is green on a retry: every failed test passed the one time it ran again (listed above as FLAKY)."
+          fi
           total="$(grep -o '<Counters total="[0-9]*"' "$out/$safe.trx" | head -n1 | grep -o '[0-9]*' || echo 0)"
           echo "Shard $LABEL ran $total test(s)."
           if [ "${total:-0}" -eq 0 ]; then
             echo "::error::Shard $LABEL selected no tests (project $PROJECT, filter '$FILTER')."
             exit 1
           fi
+
+      # Green or red: what the flake policy left out or retried, so a retried pass is never a silent one.
+      - name: Upload the flake policy evidence
+        if: ${{ always() && inputs.shard-flake-policy == 'deny-list-aware' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shard-flakes-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.test.outputs.safe || 'shard' }}
+          path: ${{ runner.temp }}/shard-flakes/**
+          if-no-files-found: ignore
+          retention-days: 10
 
       - name: Upload test results (failure only)
         if: failure()
