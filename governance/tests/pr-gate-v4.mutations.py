@@ -107,8 +107,30 @@ MUTANTS = {
     'the verdict may run hosted': nth(REFUSE_TEST, 'if false; then', 7),
     'the lane ignores the plan and always takes the heavy pool': sub(HOSTED_RUNS_ON, "${{ fromJSON(inputs.runner-heavy) }}", expected=2),
     'the lane and the build go hosted whenever the input is set, whatever the plan said': sub("needs.plan.outputs.hosted == 'true' && format(", "inputs.hosted-promotion-runner != '' && format(", expected=2),
-    'the lane does not wait for the plan': sub("    needs: plan\n    if: ${{ !cancelled() }}\n", "", expected=1),
+    'the lane does not wait for the plan': sub("    needs: [plan, build]\n    if: ${{ !cancelled() }}\n", "    needs: build\n    if: ${{ !cancelled() }}\n", expected=1),
+    'the lane does not wait for the build': sub("    needs: [plan, build]\n    if: ${{ !cancelled() }}\n", "    needs: plan\n    if: ${{ !cancelled() }}\n", expected=1),
     'the lane is skipped when the plan is skipped (dev)': sub("    if: ${{ !cancelled() }}\n    runs-on:", "    runs-on:", expected=1),
+    # lane reuses build-once bundle (ThruuAi/sm360#4530)
+    'the lane skips when build fails (skipped-and-green)': sub("    needs: [plan, build]\n    if: ${{ !cancelled() }}\n", "    needs: [plan, build]\n    if: ${{ !cancelled() && (!inputs.build-once || needs.build.result == 'success') }}\n", expected=1),
+    'the lane unpacks every bundle into one workspace': sub('if [ "$i" -gt 1 ]; then ws="$copies/', 'if false; then ws="$copies/', expected=1),
+    'the lane build-gate lets a failed build pass': sub('if [ "${BUILD_RESULT:-}" != "success" ]; then', 'if false; then', expected=1),
+    'the lane build-gate also runs on dev': sub("        if: ${{ env.GATE != 'dev' && inputs.build-once }}\n", "        if: ${{ inputs.build-once }}\n", expected=1),
+    'the lane still restores under build-once': sub("      - name: Restore\n        if: steps.scope.outputs.skip != 'true' && (env.GATE == 'dev' || !inputs.build-once)\n", "      - name: Restore\n        if: steps.scope.outputs.skip != 'true'\n", expected=1),
+    'the lane still builds under build-once': sub("      - name: Build (Release)\n        if: steps.scope.outputs.skip != 'true' && (env.GATE == 'dev' || !inputs.build-once)\n", "      - name: Build (Release)\n        if: steps.scope.outputs.skip != 'true'\n", expected=1),
+    'the lane unpack runs when build-once is off': sub("      - name: Unpack the lane test projects under this workspace (build-once)\n        if: steps.scope.outputs.skip != 'true' && env.GATE != 'dev' && inputs.build-once\n", "      - name: Unpack the lane test projects under this workspace (build-once)\n        if: steps.scope.outputs.skip != 'true' && env.GATE != 'dev'\n", expected=1),
+    'the lane unpack receives the package token': sub("          BUNDLE_DIR: ${{ runner.temp }}/lane-bundle\n", "          BUNDLE_DIR: ${{ runner.temp }}/lane-bundle\n          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}\n", expected=1),
+    'the build lane-pack receives the package token': sub("      - name: Pack the lane test projects' compiled output\n        id: pack-lane\n        env:\n", "      - name: Pack the lane test projects' compiled output\n        id: pack-lane\n        env:\n          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}\n", expected=1),
+    'the build lane-pack does not invoke bundle-script': sub('python3 "$BUNDLE_SCRIPT" pack --workspace "$GITHUB_WORKSPACE" --project "$dir" --out "$out/l$i.tar.gz" --sha "$sha"', 'true', expected=1),
+    'the lane tests still run csproj under build-once': sub('if [ "$BUILD_ONCE" = "true" ] && [ "$GATE" != "dev" ]; then reuse_build=true; fi', 'reuse_build=false', expected=2),
+    'the lane tests run dll on dev too': sub('if [ "$BUILD_ONCE" = "true" ] && [ "$GATE" != "dev" ]; then reuse_build=true; fi', 'if [ "$BUILD_ONCE" = "true" ]; then reuse_build=true; fi', expected=2),
+    'the lane unpack ignores a missing bundle count mismatch': sub('if [ "$actual" -ne "$count" ]; then', 'if false; then', expected=1),
+    'the lane receive runs when build-once is off': sub("      - name: Receive the compiled lane test projects (build-once)\n        if: steps.scope.outputs.skip != 'true' && env.GATE != 'dev' && inputs.build-once\n", "      - name: Receive the compiled lane test projects (build-once)\n        if: steps.scope.outputs.skip != 'true' && env.GATE != 'dev'\n", expected=1),
+    'the lane caches still run under build-once': sub("      - name: NuGet packages (restore from the dev cache)\n        if: steps.scope.outputs.skip != 'true' && inputs.incremental && (env.GATE == 'dev' || !inputs.build-once)\n", "      - name: NuGet packages (restore from the dev cache)\n        if: steps.scope.outputs.skip != 'true' && inputs.incremental\n", expected=1),
+    'the lane static-checks join still runs when build-gate failed': sub("steps.build-gate.outcome != 'failure' && ", '', expected=1),
+    'the lane upload can silently skip': sub("      - name: Upload lane test bundle\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n", "      - name: Upload lane test bundle\n        if: steps.pack-lane.outputs.dir != ''\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n", expected=1),
+    'the lane pack includes integration projects without a filter': sub('for raw in (unit_list, int_projects.split() if int_filter else []):', 'for raw in (unit_list, int_projects.split()):', expected=2),
+    'the lane unpack skips sha verification': sub('--expect-sha "$sha"', '--expect-sha "any"', expected=1),
+    'the lane bundle artifact holds run_attempt': sub("      - name: Upload lane test bundle\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n        with:\n          name: testbin-${{ github.run_id }}-lane\n", "      - name: Upload lane test bundle\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n        with:\n          name: testbin-${{ github.run_id }}-${{ github.run_attempt }}-lane\n", expected=1),
     'the plan ignores the base when it allows hosted': sub('and os.environ.get("BASE") in ("test", "uat", "main")', 'and True'),
     'the plan ignores the input when it allows hosted': sub('allowed = bool(hosted_runner) and ', 'allowed = '),
     'the plan stays hosted over the budget': sub('use_hosted = allowed and estimate <= budget', 'use_hosted = allowed'),
@@ -156,7 +178,7 @@ def run(mutate):
         path = os.path.join(tmp, 'dotnet-pr-v4.yml')
         with open(path, 'w', encoding='utf-8') as handle:
             handle.write(mutated)
-        done = subprocess.run([sys.executable, TEST], env={**os.environ, 'PR_GATE_V4_WORKFLOW': path}, capture_output=True, text=True, timeout=900)
+        done = subprocess.run([sys.executable, TEST, '-f'], env={**os.environ, 'PR_GATE_V4_WORKFLOW': path}, capture_output=True, text=True, timeout=900)
         return done.returncode, ''
 
 

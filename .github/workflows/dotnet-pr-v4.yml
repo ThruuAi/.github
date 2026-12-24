@@ -275,12 +275,13 @@ on:
         default: ""
       build-once:
         description: >-
-          On a test, main or uat pull request, compile ONCE (omni237#7781). A `build` job, on `runner-heavy`, restores and builds the whole
-          `solution` (against the dev cache, like the shard did), packs each shard project's compiled output with `bundle-script`, and
-          uploads it; the shards download their project's bundle, unpack it and run `dotnet test <assembly>.dll`: no checkout-time
-          restore, no cache restore, no build. A red `build` starts no shard and turns the verdict red. Needs `shard-restore: token` (the
-          `artifact` pair is not changed; `plan` fails on the combination) and `bundle-script`. Default false: every shard restores and
-          builds its own project, as before.
+          On a test, main or uat pull request, compile ONCE (omni237#7781, ThruuAi/sm360#4530). A `build` job, on `runner-heavy`, restores
+          and builds the whole `solution` (against the dev cache, like the shard did), packs each shard project's compiled output and the
+          lane's test projects with `bundle-script`, and uploads them; the shards and `lane` download their bundles, unpack them and run
+          `dotnet test <assembly>.dll`: no checkout-time restore, no cache restore, no build (the lane's non-compile checks stay). A red
+          `build` starts no shard, turns `lane` red explicitly (never skipped-and-green), and turns the verdict red. Needs
+          `shard-restore: token` (the `artifact` pair is not changed; `plan` fails on the combination) and `bundle-script`. Default false
+          (and dev pull requests): neither `lane` nor the shards change.
         type: boolean
         required: false
         default: false
@@ -288,8 +289,9 @@ on:
         description: >-
           With `build-once`. Repository-relative path of the script that packs and unpacks a compiled test project
           (omni237 infra/ci/test_output_bundle.py: `pack --workspace --project --out --sha`, `unpack --workspace --bundle --expect-sha`).
-          Plain path, checked by `plan`. It runs from the pull request's checkout in `build` and in each shard, which already run the pull
-          request's tests; it holds no secret in the shard, and in `build` it runs after the restore step, where the token is not set.
+          Plain path, checked by `plan`. It runs from the pull request's checkout in `build`, in `lane`, and in each shard, which already
+          run the pull request's tests; it holds no secret in `lane` or the shard, and in `build` it runs after the restore step, where the
+          token is not set.
         type: string
         required: false
         default: ""
@@ -322,12 +324,15 @@ permissions:
   contents: read
 
 jobs:
-  # The lane waits for the plan (an instant skip on a dev pull request) only to learn where to run: the plan decides, once, whether this run
-  # uses the hosted promotion runner, and the lane, `build` and the shards all follow that one answer. `!cancelled()` keeps the lane running when
-  # the plan failed (it then runs self-hosted and the verdict is red anyway). A re-run of failed jobs keeps the plan's recorded answer.
+  # The lane waits for `plan` (an instant skip on a dev pull request) to learn where to run, and for `build` (an instant skip
+  # on dev or when `build-once` is off) so that with `build-once: true` on a test, main or uat pull request it reuses the compiled
+  # test projects from `build` instead of compiling a second time (ThruuAi/sm360#4530). `!cancelled()` keeps the lane running when
+  # `plan` or `build` was skipped or failed: with `build-once` off (or on dev) it runs as before; with `build-once` on off dev,
+  # `Require a green build (build-once)` fails the lane explicitly whenever `build` did not succeed (never skipped-and-green). A
+  # re-run of failed jobs keeps the plan's recorded answer.
   lane:
     name: lane
-    needs: plan
+    needs: [plan, build]
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.plan.outputs.hosted == 'true' && format('["{0}"]', inputs.hosted-promotion-runner) || inputs.runner-heavy) }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -360,6 +365,21 @@ jobs:
       - name: Note the job start (hosted minutes)
         if: ${{ runner.environment == 'github-hosted' }}
         run: date +%s > "$RUNNER_TEMP/hosted-job-start"
+
+      # build-once on a test, main or uat pull request (ThruuAi/sm360#4530): `lane` reuses the compiled bundle from `build`, so a
+      # failed, cancelled or skipped `build` must turn `lane` red explicitly rather than skipping `lane` or compiling a second time.
+      - name: Require a green build (build-once)
+        id: build-gate
+        if: ${{ env.GATE != 'dev' && inputs.build-once }}
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          set -euo pipefail
+          if [ "${BUILD_RESULT:-}" != "success" ]; then
+            echo "::error::build-once is on and the build job did not succeed (build=${BUILD_RESULT:-unknown}, plan=${PLAN_RESULT:-unknown})"
+            exit 1
+          fi
 
       # FIRST, before checkout, the static checks or any .NET step (see JOB-PRIVATE NUGET FOLDERS above).
       - name: Use job-owned NuGet locations
@@ -518,7 +538,7 @@ jobs:
           cache-dependency-path: ${{ inputs.cache-dependency-path }}
 
       - name: NuGet packages (restore from the dev cache)
-        if: steps.scope.outputs.skip != 'true' && inputs.incremental
+        if: steps.scope.outputs.skip != 'true' && inputs.incremental && (env.GATE == 'dev' || !inputs.build-once)
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           # The folder the compiled-output cache below was built against (see JOB-PRIVATE NUGET FOLDERS).
@@ -530,7 +550,7 @@ jobs:
       # a cache written under a PR ref is invisible to every other PR). Prefix match picks the newest.
       - name: Compiled output (restore obj/ from dev)
         id: obj
-        if: steps.scope.outputs.skip != 'true' && inputs.incremental
+        if: steps.scope.outputs.skip != 'true' && inputs.incremental && (env.GATE == 'dev' || !inputs.build-once)
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: |
@@ -544,7 +564,7 @@ jobs:
       # "now", which rebuilds everything: slow, never wrong. A script that FAILS is a red job: it stamps
       # old before it stamps new, and a half-done run would hide a changed file behind a stale output.
       - name: Normalise file times against the cached tree
-        if: steps.scope.outputs.skip != 'true' && inputs.incremental
+        if: steps.scope.outputs.skip != 'true' && inputs.incremental && (env.GATE == 'dev' || !inputs.build-once)
         env:
           PINNED: ${{ inputs.global-json-sdk }}
         run: |
@@ -576,7 +596,7 @@ jobs:
       # Fail closed: no start record, a process that is gone without a result, or no result within 10 minutes
       # (the longest check takes under a minute) is a failure, never a pass.
       - name: Static checks (result)
-        if: ${{ !cancelled() && inputs.static-checks != '' && inputs.static-checks-background }}
+        if: ${{ !cancelled() && steps.build-gate.outcome != 'failure' && inputs.static-checks != '' && inputs.static-checks-background }}
         run: |
           set -uo pipefail
           dir="$RUNNER_TEMP/static-checks-bg"
@@ -611,7 +631,7 @@ jobs:
       # says the RLS slice runs. The rest of the solution (E2E, AppHost) is compiled by the repository's producer
       # workflow on the base branch after the merge.
       - name: Restore
-        if: steps.scope.outputs.skip != 'true'
+        if: steps.scope.outputs.skip != 'true' && (env.GATE == 'dev' || !inputs.build-once)
         env:
           GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
           SOLUTION: ${{ inputs.solution }}
@@ -638,7 +658,7 @@ jobs:
       # costs about 1.5 minutes on a cold 2-core runner); the next step checks them on the changed
       # files, and the caller's nightly builds with them on.
       - name: Build (Release)
-        if: steps.scope.outputs.skip != 'true'
+        if: steps.scope.outputs.skip != 'true' && (env.GATE == 'dev' || !inputs.build-once)
         env:
           SOLUTION: ${{ inputs.solution }}
           MSBUILD_ARGS: ${{ inputs.msbuild-args }}
@@ -665,6 +685,77 @@ jobs:
           for t in "${targets[@]}"; do
             dotnet build "$t" -c Release --no-restore --nologo -v q -p:EnforceCodeStyleInBuild=false "${flags[@]}" "${extra[@]}"
           done
+
+      # build-once (ThruuAi/sm360#4530): on a test, main or uat pull request, the lane's test projects were compiled once by
+      # `build` and arrive in one bundle artifact named per run (so "Re-run failed jobs" on `lane` still finds it). No token here.
+      - name: Receive the compiled lane test projects (build-once)
+        if: steps.scope.outputs.skip != 'true' && env.GATE != 'dev' && inputs.build-once
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: testbin-${{ github.run_id }}-lane
+          path: ${{ runner.temp }}/lane-bundle
+
+      - name: Unpack the lane test projects under this workspace (build-once)
+        if: steps.scope.outputs.skip != 'true' && env.GATE != 'dev' && inputs.build-once
+        env:
+          BUNDLE_SCRIPT: ${{ inputs.bundle-script }}
+          BUNDLE_DIR: ${{ runner.temp }}/lane-bundle
+          UNIT_PROJECTS: ${{ inputs.unit-projects }}
+          INTEGRATION_PROJECTS: ${{ inputs.integration-projects }}
+          INTEGRATION_FILTER: ${{ inputs.integration-filter }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          list="$RUNNER_TEMP/lane-unpack.txt"
+          python3 - > "$list" <<'PY'
+          import os, re
+          unit_list = os.environ.get("UNIT_PROJECTS", "").split()
+          assert unit_list, "build-once: unit-projects is empty"
+          int_projects = os.environ.get("INTEGRATION_PROJECTS", "")
+          int_filter = os.environ.get("INTEGRATION_FILTER", "")
+          projects = []
+          for raw in (unit_list, int_projects.split() if int_filter else []):
+              for p in raw:
+                  if p not in projects:
+                      projects.append(p)
+          dirs = []
+          for p in projects:
+              assert re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._/-]*\.csproj", p) and not any(s in ("", ".", "..") for s in p.split("/")), (
+                  f"build-once needs a plain .csproj path in lane projects, got {p!r}"
+              )
+              d = p.rsplit("/", 1)[0] if "/" in p else "."
+              if d not in dirs:
+                  dirs.append(d)
+          for d in dirs:
+              print(d)
+          PY
+          count="$(wc -l < "$list" | tr -d ' ')"
+          actual="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name 'l*.tar.gz' | wc -l | tr -d ' ')"
+          if [ "$actual" -ne "$count" ]; then
+            echo "::error::build-once: expected $count lane bundle(s) in $BUNDLE_DIR, found $actual"
+            exit 1
+          fi
+          # One workspace per bundle. Test projects that reference the same web project carry the same obj/ assets, and every bundle
+          # numbers its `.bundle-roots/<n>` from 0; `unpack` refuses to write over a file. The first bundle goes into this checkout,
+          # every other one into its own copy, all copies taken before the first unpack.
+          copies="$RUNNER_TEMP/lane-ws"; rm -rf "$copies"; mkdir -p "$copies"
+          i=0
+          while IFS= read -r dir; do
+            i=$((i + 1))
+            if [ "$i" -gt 1 ]; then
+              mkdir "$copies/p_${dir//\//__}"
+              cp -a "$GITHUB_WORKSPACE/." "$copies/p_${dir//\//__}/"
+            fi
+          done < "$list"
+          i=0
+          while IFS= read -r dir; do
+            i=$((i + 1))
+            bundle="$BUNDLE_DIR/l$i.tar.gz"
+            [ -f "$bundle" ] || { echo "::error::build-once: missing lane bundle $bundle"; exit 1; }
+            ws="$GITHUB_WORKSPACE"
+            if [ "$i" -gt 1 ]; then ws="$copies/p_${dir//\//__}"; fi
+            python3 "$BUNDLE_SCRIPT" unpack --workspace "$ws" --bundle "$bundle" --expect-sha "$sha"
+          done < "$list"
 
       # Style and whitespace on the changed files only, against the base (HEAD^1 of the merge commit).
       # Deleted files are excluded; a pull request with no .cs change skips the step.
@@ -705,16 +796,46 @@ jobs:
           RLS: ${{ steps.select.outputs.rls }}
           INT_PROJECTS: ${{ inputs.integration-projects }}
           INT_FILTER: ${{ inputs.integration-filter }}
+          BUILD_ONCE: ${{ inputs.build-once }}
         run: |
           set -uo pipefail
+          BUILD_ONCE="${BUILD_ONCE:-false}"; GATE="${GATE:-dev}"
+          reuse_build=false
+          if [ "$BUILD_ONCE" = "true" ] && [ "$GATE" != "dev" ]; then reuse_build=true; fi
+          resolve_dll() {
+            local p="$1" dir name
+            dll=""
+            dir="${p%/*}"
+            if [ "$dir" = "$p" ]; then dir="."; fi
+            name="$(basename "$p" .csproj)"
+            # The unpack step gave every bundle but the first its own copy of the checkout.
+            if [ -d "$RUNNER_TEMP/lane-ws/p_${dir//\//__}" ]; then dir="$RUNNER_TEMP/lane-ws/p_${dir//\//__}/$dir"; fi
+            if [ -f "$dir/bin/Release/net10.0/$name.dll" ]; then
+              dll="$dir/bin/Release/net10.0/$name.dll"
+              return 0
+            fi
+            local found=( "$dir"/bin/Release/*/"$name.dll" )
+            if [ "${#found[@]}" -eq 1 ] && [ -f "${found[0]}" ]; then
+              dll="${found[0]}"
+              return 0
+            fi
+            echo "::error::build-once: $dir/bin/Release/net10.0/$name.dll is not there after the unpack"
+            return 1
+          }
           mkdir -p "$RUNNER_TEMP/trx"
           rc=0
           rls_pid=""
           if [ "$INCREMENTAL" = "true" ] && [ "$RLS" != "false" ] && [ -n "$INT_FILTER" ] && [ -n "$INT_PROJECTS" ]; then
             ( for p in $INT_PROJECTS; do
                 name="$(basename "$p" .csproj)"
-                dotnet test "$p" --no-build --no-restore -c Release --nologo --filter "$INT_FILTER" \
-                  --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || exit 1
+                if [ "$reuse_build" = "true" ]; then
+                  resolve_dll "$p" || exit 1
+                  dotnet test "$dll" --nologo --filter "$INT_FILTER" \
+                    --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || exit 1
+                else
+                  dotnet test "$p" --no-build --no-restore -c Release --nologo --filter "$INT_FILTER" \
+                    --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || exit 1
+                fi
               done ) > "$RUNNER_TEMP/rls.log" 2>&1 &
             rls_pid=$!
           fi
@@ -727,8 +848,17 @@ jobs:
             for p in $PROJECTS; do
               name="$(basename "$p" .csproj)"
               echo "::group::dotnet test $name (${UNIT_MODE:-all})"
-              dotnet test "$p" --no-build --no-restore -c Release --nologo "${args[@]}" \
-                --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || rc=1
+              if [ "$reuse_build" = "true" ]; then
+                if resolve_dll "$p"; then
+                  dotnet test "$dll" --nologo "${args[@]}" \
+                    --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || rc=1
+                else
+                  rc=1
+                fi
+              else
+                dotnet test "$p" --no-build --no-restore -c Release --nologo "${args[@]}" \
+                  --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || rc=1
+              fi
               echo "::endgroup::"
             done
           fi
@@ -743,15 +873,48 @@ jobs:
         env:
           PROJECTS: ${{ inputs.integration-projects }}
           FILTER: ${{ inputs.integration-filter }}
+          BUILD_ONCE: ${{ inputs.build-once }}
         run: |
           set -euo pipefail
+          BUILD_ONCE="${BUILD_ONCE:-false}"; GATE="${GATE:-dev}"
+          reuse_build=false
+          if [ "$BUILD_ONCE" = "true" ] && [ "$GATE" != "dev" ]; then reuse_build=true; fi
+          resolve_dll() {
+            local p="$1" dir name
+            dll=""
+            dir="${p%/*}"
+            if [ "$dir" = "$p" ]; then dir="."; fi
+            name="$(basename "$p" .csproj)"
+            # The unpack step gave every bundle but the first its own copy of the checkout.
+            if [ -d "$RUNNER_TEMP/lane-ws/p_${dir//\//__}" ]; then dir="$RUNNER_TEMP/lane-ws/p_${dir//\//__}/$dir"; fi
+            if [ -f "$dir/bin/Release/net10.0/$name.dll" ]; then
+              dll="$dir/bin/Release/net10.0/$name.dll"
+              return 0
+            fi
+            local found=( "$dir"/bin/Release/*/"$name.dll" )
+            if [ "${#found[@]}" -eq 1 ] && [ -f "${found[0]}" ]; then
+              dll="${found[0]}"
+              return 0
+            fi
+            echo "::error::build-once: $dir/bin/Release/net10.0/$name.dll is not there after the unpack"
+            return 1
+          }
           mkdir -p "$RUNNER_TEMP/trx"
           rc=0
           for p in $PROJECTS; do
             name="$(basename "$p" .csproj)"
             echo "::group::dotnet test $name (filtered)"
-            dotnet test "$p" --no-build --no-restore -c Release --nologo --filter "$FILTER" \
-              --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || rc=1
+            if [ "$reuse_build" = "true" ]; then
+              if resolve_dll "$p"; then
+                dotnet test "$dll" --nologo --filter "$FILTER" \
+                  --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || rc=1
+              else
+                rc=1
+              fi
+            else
+              dotnet test "$p" --no-build --no-restore -c Release --nologo --filter "$FILTER" \
+                --logger "trx;LogFileName=$name.trx" --results-directory "$RUNNER_TEMP/trx/$name" || rc=1
+            fi
             echo "::endgroup::"
           done
           exit "$rc"
@@ -1045,11 +1208,12 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # build-once (omni237#7781): the ONE compile of the run. The shard's setup steps (no GitHub-hosted runner, job-owned NuGet folders,
-  # the pinned SDK, the dev caches), then the whole solution is restored and built once, on `runner-heavy` (x64, the pool the dev compile
-  # producer caches obj/ on, so this is a delta, not a cold build), and each shard project's output is packed and uploaded. Token mode
-  # only: the Restore step is the shard's, with the package token in that step's environment alone; the pack step runs the caller's
-  # script without it. A red job here starts no shard (the shards' `if`) and turns the verdict red.
+  # build-once (omni237#7781, ThruuAi/sm360#4530): the ONE compile of the run. The shard's setup steps (no GitHub-hosted runner,
+  # job-owned NuGet folders, the pinned SDK, the dev caches), then the whole solution is restored and built once, on `runner-heavy`
+  # (x64, the pool the dev compile producer caches obj/ on, so this is a delta, not a cold build), and each shard project's output
+  # plus the lane's test projects are packed and uploaded. Token mode only: the Restore step is the shard's, with the package token
+  # in that step's environment alone; the pack steps run the caller's script without it. A red job here starts no shard, makes
+  # `lane` fail explicitly (never skipped-and-green), and turns the verdict red.
   build:
     name: build
     needs: plan
@@ -1287,6 +1451,63 @@ jobs:
         with:
           name: testbin-${{ github.run_id }}-p4
           path: ${{ steps.pack.outputs.p4 }}
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+          if-no-files-found: error
+
+      # One bundle artifact for the lane's test projects (unit-projects, plus integration-projects when integration-filter is set),
+      # packed with the same bundle script so `lane` unpacks and runs `dotnet test <assembly>.dll` without compiling a second time
+      # (ThruuAi/sm360#4530). No token in this step's environment.
+      - name: Pack the lane test projects' compiled output
+        id: pack-lane
+        env:
+          UNIT_PROJECTS: ${{ inputs.unit-projects }}
+          INTEGRATION_PROJECTS: ${{ inputs.integration-projects }}
+          INTEGRATION_FILTER: ${{ inputs.integration-filter }}
+          BUNDLE_SCRIPT: ${{ inputs.bundle-script }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bundles-lane"; rm -rf "$out"; mkdir -p "$out"
+          sha="$(git rev-parse HEAD)"
+          python3 - > "$RUNNER_TEMP/lane-projects.txt" <<'PY'
+          import os, re
+          unit_list = os.environ.get("UNIT_PROJECTS", "").split()
+          assert unit_list, "build-once: unit-projects is empty"
+          int_projects = os.environ.get("INTEGRATION_PROJECTS", "")
+          int_filter = os.environ.get("INTEGRATION_FILTER", "")
+          projects = []
+          for raw in (unit_list, int_projects.split() if int_filter else []):
+              for p in raw:
+                  if p not in projects:
+                      projects.append(p)
+          dirs = []
+          for p in projects:
+              assert re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._/-]*\.csproj", p) and not any(s in ("", ".", "..") for s in p.split("/")), (
+                  f"build-once needs a plain .csproj path in lane projects, got {p!r}"
+              )
+              d = p.rsplit("/", 1)[0] if "/" in p else "."
+              if d not in dirs:
+                  dirs.append(d)
+          for d in dirs:
+              print(d)
+          PY
+          i=0
+          while IFS= read -r dir; do
+            i=$((i + 1))
+            python3 "$BUNDLE_SCRIPT" pack --workspace "$GITHUB_WORKSPACE" --project "$dir" --out "$out/l$i.tar.gz" --sha "$sha"
+          done < "$RUNNER_TEMP/lane-projects.txt"
+          {
+            echo "dir=$out"
+            echo "count=$i"
+          } >> "$GITHUB_OUTPUT"
+          ls -l "$out"
+
+      - name: Upload lane test bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: testbin-${{ github.run_id }}-lane
+          path: ${{ runner.temp }}/bundles-lane
           compression-level: 0
           overwrite: true
           retention-days: 1
