@@ -272,6 +272,9 @@ class Verdict(Scratch):
     def test_the_dev_gate_that_ran_a_build_is_red(self):
         self.red('dev', 'success', 'skipped', 'skipped', build='success', said='the dev gate ran a plan or shards')
 
+    def test_dev_with_build_once_on_and_skipped_build_is_green(self):
+        self.green('dev', 'success', 'skipped', 'skipped', build_once='true', build='skipped')
+
     def test_a_plan_with_no_shards_is_red_even_when_everything_else_is_green(self):
         for count in ('', '0', 'x', '-1'):
             with self.subTest(count=count):
@@ -600,8 +603,8 @@ class HostedPromotion(Scratch):
                 with self.subTest(job=job, names=names):
                     self.assertEqual(evaluate(expression, **names), want)
 
-    def test_the_lane_waits_for_the_plan_but_still_runs_when_the_plan_is_skipped_or_failed(self):
-        self.assertEqual(self.jobs['lane']['needs'], 'plan')
+    def test_the_lane_waits_for_the_plan_and_build_but_still_runs_when_skipped_or_failed(self):
+        self.assertEqual(self.jobs['lane']['needs'], ['plan', 'build'])
         self.assertEqual(self.jobs['lane']['if'], '${{ !cancelled() }}')
 
     def test_the_shards_follow_the_planned_runner_and_the_plan_stays_self_hosted(self):
@@ -990,6 +993,505 @@ class SdkTimes(Scratch):
         done = self.normalise(root=sibling)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertGreater(os.path.getmtime(keep), OLD)
+
+
+PACK_LANE = "Pack the lane test projects' compiled output"
+UPLOAD_LANE = 'Upload lane test bundle'
+BUILD_GATE = 'Require a green build (build-once)'
+RECEIVE_LANE = 'Receive the compiled lane test projects (build-once)'
+UNPACK_LANE = 'Unpack the lane test projects under this workspace (build-once)'
+LANE_TESTS = 'Tests (unit, then RLS slice)'
+LANE_INT_TESTS = 'Integration tests (filtered)'
+STATIC_RESULT = 'Static checks (result)'
+
+
+def eval_step_if(expression, **names):
+    """Evaluate a step `if:` made of ==, !=, &&, ||, !, parentheses, string literals and the context keys in `names`."""
+    py = re.sub(r"^\$\{\{\s*|\s*\}\}$", '', expression.strip())
+    py = py.replace('&&', ' and ').replace('||', ' or ')
+    py = re.sub(r'!(?!=)', ' not ', py)
+    for dotted, var in (
+        ('steps.scope.outputs.skip', 'SKIP'),
+        ('steps.build-gate.outcome', 'BUILD_GATE_OUTCOME'),
+        ('inputs.incremental', 'INCREMENTAL'),
+        ('inputs.build-once', 'BUILD_ONCE'),
+        ('inputs.static-checks-background', 'STATIC_BG'),
+        ('inputs.static-checks', 'STATIC_CHECKS'),
+        ('env.GATE', 'GATE'),
+    ):
+        py = py.replace(dotted, var)
+    return bool(eval(py, {'__builtins__': {}, 'cancelled': lambda: names.get('CANCELLED', False)}, names))
+
+
+class LaneBuildOnceShape(Shape):
+    """ThruuAi/sm360#4530: under build-once, `build` also packs the lane's test projects and `lane` reuses them."""
+
+    def test_build_packs_and_uploads_the_lane_test_bundle_without_the_token(self):
+        names = [s.get('name') for s in self.jobs['build']['steps']]
+        pack = self.step('build', PACK_LANE)
+        upload = self.step('build', UPLOAD_LANE)
+        self.assertEqual(pack.get('id'), 'pack-lane')
+        self.assertLess(names.index('Build (Release, the whole solution, once)'), names.index(PACK_LANE))
+        self.assertLess(names.index(PACK_LANE), names.index(UPLOAD_LANE))
+        for step in (pack, upload):
+            text = json.dumps(step)
+            self.assertNotIn('GH_PACKAGES_TOKEN', text)
+            self.assertNotIn('secrets.', text)
+        self.assertEqual(upload['uses'], 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02')
+        self.assertNotIn('if', upload)
+        self.assertEqual(upload['with']['name'], 'testbin-${{ github.run_id }}-lane')
+        self.assertEqual(upload['with']['path'], '${{ runner.temp }}/bundles-lane')
+        self.assertNotIn('run_attempt', upload['with']['name'])
+        self.assertIs(upload['with'].get('overwrite'), True)
+        self.assertEqual(upload['with']['if-no-files-found'], 'error')
+        self.assertEqual(upload['with']['retention-days'], 1)
+        self.assertEqual(upload['with']['compression-level'], 0)
+
+    def test_lane_needs_plan_and_build_and_fails_explicitly_never_skipped_when_build_fails(self):
+        lane = self.jobs['lane']
+        self.assertEqual(lane['needs'], ['plan', 'build'])
+        # Never gate the job on `needs.build.result == 'success'`: a failed build would skip `lane` (skipped-and-green).
+        self.assertEqual(lane['if'], '${{ !cancelled() }}')
+        names = [s.get('name') for s in lane['steps']]
+        self.assertEqual(names[2], BUILD_GATE)
+        gate = self.step('lane', BUILD_GATE)
+        self.assertEqual(gate.get('id'), 'build-gate')
+        self.assertEqual(gate['env']['BUILD_RESULT'], '${{ needs.build.result }}')
+        self.assertEqual(gate['env']['PLAN_RESULT'], '${{ needs.plan.result }}')
+        for g, bo, want in (
+            ('dev', False, False),
+            ('dev', True, False),
+            ('test', False, False),
+            ('uat', False, False),
+            ('test', True, True),
+            ('uat', True, True),
+        ):
+            with self.subTest(gate=g, build_once=bo):
+                self.assertEqual(eval_step_if(gate['if'], GATE=g, BUILD_ONCE=bo), want)
+
+    def test_lane_skips_compile_and_cache_steps_only_under_build_once_off_dev_and_unpacks_instead(self):
+        compile_steps = (
+            'NuGet packages (restore from the dev cache)',
+            'Compiled output (restore obj/ from dev)',
+            'Normalise file times against the cached tree',
+            'Restore',
+            'Build (Release)',
+        )
+        for name in compile_steps:
+            cond = self.step('lane', name)['if']
+            for g, bo, want in (
+                ('dev', False, True),
+                ('dev', True, True),
+                ('test', False, True),
+                ('uat', False, True),
+                ('test', True, False),
+                ('uat', True, False),
+            ):
+                with self.subTest(step=name, gate=g, build_once=bo):
+                    self.assertEqual(eval_step_if(cond, SKIP='false', INCREMENTAL=True, GATE=g, BUILD_ONCE=bo), want)
+                    self.assertFalse(eval_step_if(cond, SKIP='true', INCREMENTAL=True, GATE=g, BUILD_ONCE=bo))
+            if name not in ('Restore', 'Build (Release)'):
+                self.assertFalse(eval_step_if(cond, SKIP='false', INCREMENTAL=False, GATE='dev', BUILD_ONCE=False))
+
+        receive = self.step('lane', RECEIVE_LANE)
+        unpack = self.step('lane', UNPACK_LANE)
+        self.assertEqual(receive['uses'], 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093')
+        self.assertEqual(receive['with']['name'], 'testbin-${{ github.run_id }}-lane')
+        self.assertEqual(receive['with']['path'], '${{ runner.temp }}/lane-bundle')
+        for step in (receive, unpack):
+            for g, bo, want in (
+                ('dev', False, False),
+                ('dev', True, False),
+                ('test', False, False),
+                ('uat', False, False),
+                ('test', True, True),
+                ('uat', True, True),
+            ):
+                with self.subTest(step=step['name'], gate=g, build_once=bo):
+                    self.assertEqual(eval_step_if(step['if'], SKIP='false', GATE=g, BUILD_ONCE=bo), want)
+                    self.assertFalse(eval_step_if(step['if'], SKIP='true', GATE=g, BUILD_ONCE=bo))
+
+        names = [s.get('name') for s in self.jobs['lane']['steps']]
+        self.assertLess(names.index('Build (Release)'), names.index(RECEIVE_LANE))
+        self.assertLess(names.index(RECEIVE_LANE), names.index(UNPACK_LANE))
+        self.assertLess(names.index(UNPACK_LANE), names.index(LANE_TESTS))
+
+    def test_lane_preserves_non_compile_checks_and_gains_no_new_secret_or_permission(self):
+        for name in ('Docs-only change', 'Static checks', 'Select tests',
+                     'Code style (changed files)',
+                     'Upload test results (failure only)',
+                     'Pinned .NET SDK (the version global.json names, same install path on every runner)',
+                     '.NET SDK from the image (must satisfy global.json)',
+                     'Setup .NET (SDK from global.json, NuGet cache)'):
+            cond = str(self.step('lane', name).get('if', ''))
+            self.assertNotIn('build-once', cond, name)
+
+        static_res = self.step('lane', STATIC_RESULT)['if']
+        self.assertTrue(eval_step_if(static_res, CANCELLED=False, BUILD_GATE_OUTCOME='skipped', STATIC_CHECKS='echo ok', STATIC_BG=True))
+        self.assertTrue(eval_step_if(static_res, CANCELLED=False, BUILD_GATE_OUTCOME='success', STATIC_CHECKS='echo ok', STATIC_BG=True))
+        self.assertFalse(eval_step_if(static_res, CANCELLED=False, BUILD_GATE_OUTCOME='failure', STATIC_CHECKS='echo ok', STATIC_BG=True))
+
+        # Secrets and permissions audit: workflow and lane get NO new secret, token or permission.
+        self.assertEqual(list(self.on['workflow_call']['secrets']), ['GH_PACKAGES_TOKEN'])
+        self.assertEqual(self.jobs['lane']['permissions'], {'contents': 'read'})
+        self.assertEqual(self.jobs['build']['permissions'], {'contents': 'read'})
+        lane_header = {k: v for k, v in self.jobs['lane'].items() if k != 'steps'}
+        for needle in ('secrets.', 'GH_PACKAGES_TOKEN', 'github.token', 'GITHUB_TOKEN'):
+            self.assertNotIn(needle, json.dumps(lane_header), needle)
+        lane_secret_steps = [
+            s['name'] for s in self.jobs['lane']['steps']
+            if any(k in json.dumps(s) for k in ('secrets.', 'GH_PACKAGES_TOKEN', 'github.token', 'GITHUB_TOKEN'))
+        ]
+        self.assertEqual(lane_secret_steps, ['Restore'])
+        build_secret_steps = [
+            s['name'] for s in self.jobs['build']['steps']
+            if any(k in json.dumps(s) for k in ('secrets.', 'GH_PACKAGES_TOKEN', 'github.token', 'GITHUB_TOKEN'))
+        ]
+        self.assertEqual(build_secret_steps, ['Restore (solution)'])
+
+
+class LaneBuildOnce(Scratch):
+    """Run the new and changed steps of `build` and `lane` under build-once on/off and dev/test/uat."""
+
+    def init_git(self):
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+        for args in (('init', '-q'), ('commit', '-q', '--allow-empty', '-m', 'init')):
+            subprocess.run(['git', *args], cwd=self.work, env=env, check=True, capture_output=True)
+        return subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=self.work, check=True, capture_output=True, text=True).stdout.strip()
+
+    def fake_bundle_script(self):
+        script = os.path.join(self.work, 'infra', 'ci', 'fake_bundle.py')
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        log = os.path.join(self.root, 'bundle-calls.jsonl')
+        with open(script, 'w', encoding='utf-8') as handle:
+            handle.write(f'''import json, os, sys
+with open({log!r}, "a", encoding="utf-8") as h:
+    h.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "pack":
+    out = sys.argv[sys.argv.index("--out") + 1]
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "wb") as h:
+        h.write(b"fake-tar")
+''')
+        return 'infra/ci/fake_bundle.py', log
+
+    def fake_dotnet(self, exit_code=0):
+        bindir = os.path.join(self.root, 'bin')
+        os.makedirs(bindir, exist_ok=True)
+        log = os.path.join(self.root, 'dotnet-calls.txt')
+        path = os.path.join(bindir, 'dotnet')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(f'''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> {log!r}
+exit {exit_code}
+''')
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        return bindir, log
+
+    def test_build_gate_passes_on_success_and_fails_on_failure_cancelled_skipped_or_empty(self):
+        done = self.run_step('lane', BUILD_GATE, BUILD_RESULT='success', PLAN_RESULT='success')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for result in ('failure', 'cancelled', 'skipped', ''):
+            with self.subTest(result=result):
+                done = self.run_step('lane', BUILD_GATE, BUILD_RESULT=result, PLAN_RESULT='success')
+                self.assertNotEqual(done.returncode, 0, f'expected failure for {result!r}')
+                self.assertIn('build job did not succeed', done.stdout)
+
+    def test_build_packs_unit_projects_and_excludes_integration_projects_without_filter(self):
+        sha = self.init_git()
+        script, log = self.fake_bundle_script()
+        done = self.run_step(
+            'build', PACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            UNIT_PROJECTS='tests/Unit/A/A.csproj\ntests/Unit/B/B.csproj tests/Unit/A/A.csproj',
+            INTEGRATION_PROJECTS='tests/Int/I.csproj',
+            INTEGRATION_FILTER='',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        out = self.outputs()
+        self.assertEqual(out['count'], '2')
+        self.assertEqual(sorted(os.listdir(out['dir'])), ['l1.tar.gz', 'l2.tar.gz'])
+        with open(log, encoding='utf-8') as handle:
+            calls = [json.loads(line) for line in handle]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c[c.index('--project') + 1] for c in calls], ['tests/Unit/A', 'tests/Unit/B'])
+        self.assertEqual([c[c.index('--sha') + 1] for c in calls], [sha, sha])
+
+    def test_build_packs_integration_projects_too_when_integration_filter_is_set(self):
+        self.init_git()
+        script, log = self.fake_bundle_script()
+        done = self.run_step(
+            'build', PACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            UNIT_PROJECTS='tests/Unit/A/A.csproj',
+            INTEGRATION_PROJECTS='tests/Int/I.csproj',
+            INTEGRATION_FILTER='Category=RLS',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.outputs()['count'], '2')
+        with open(log, encoding='utf-8') as handle:
+            calls = [json.loads(line) for line in handle]
+        self.assertEqual([c[c.index('--project') + 1] for c in calls], ['tests/Unit/A', 'tests/Int'])
+
+    def test_build_pack_lane_refuses_empty_or_unsafe_project_paths(self):
+        self.init_git()
+        script, _ = self.fake_bundle_script()
+        for bad in ('', '   ', '../A/A.csproj', '/abs/A.csproj', 'a/A.vbproj', 'a//A.csproj', './A.csproj'):
+            with self.subTest(bad=bad):
+                done = self.run_step(
+                    'build', PACK_LANE,
+                    GITHUB_WORKSPACE=self.work,
+                    BUNDLE_SCRIPT=script,
+                    UNIT_PROJECTS=bad,
+                    INTEGRATION_PROJECTS='',
+                    INTEGRATION_FILTER='',
+                )
+                self.assertNotEqual(done.returncode, 0)
+        # Empty unit-projects still fails even when integration-projects + integration-filter are set.
+        done = self.run_step(
+            'build', PACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            UNIT_PROJECTS='   ',
+            INTEGRATION_PROJECTS='tests/Int/I.csproj',
+            INTEGRATION_FILTER='Category=RLS',
+        )
+        self.assertNotEqual(done.returncode, 0)
+
+    def test_pack_and_unpack_deduplicate_same_directory_and_support_root_csproj(self):
+        sha = self.init_git()
+        script, log = self.fake_bundle_script()
+        done = self.run_step(
+            'build', PACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            UNIT_PROJECTS='tests/Unit/A.csproj tests/Unit/B.csproj RootTests.csproj',
+            INTEGRATION_PROJECTS='',
+            INTEGRATION_FILTER='',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        out = self.outputs()
+        self.assertEqual(out['count'], '2')
+        self.assertEqual(sorted(os.listdir(out['dir'])), ['l1.tar.gz', 'l2.tar.gz'])
+        with open(log, encoding='utf-8') as handle:
+            calls = [json.loads(line) for line in handle]
+        self.assertEqual([c[c.index('--project') + 1] for c in calls], ['tests/Unit', '.'])
+
+        os.remove(log)
+        done = self.run_step(
+            'lane', UNPACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            BUNDLE_DIR=out['dir'],
+            UNIT_PROJECTS='tests/Unit/A.csproj tests/Unit/B.csproj RootTests.csproj',
+            INTEGRATION_PROJECTS='',
+            INTEGRATION_FILTER='',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(log, encoding='utf-8') as handle:
+            unpack_calls = [json.loads(line) for line in handle]
+        self.assertEqual(len(unpack_calls), 2)
+        self.assertEqual([c[c.index('--expect-sha') + 1] for c in unpack_calls], [sha, sha])
+
+    def test_lane_unpacks_all_bundles_with_expected_sha_and_refuses_mismatch(self):
+        sha = self.init_git()
+        script, log = self.fake_bundle_script()
+        bdir = os.path.join(self.temp, 'lane-bundle')
+        os.makedirs(bdir)
+        for name in ('l1.tar.gz', 'l2.tar.gz'):
+            with open(os.path.join(bdir, name), 'wb') as handle:
+                handle.write(b'fake')
+        done = self.run_step(
+            'lane', UNPACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            BUNDLE_DIR=bdir,
+            UNIT_PROJECTS='tests/Unit/A/A.csproj\ntests/Unit/B/B.csproj',
+            INTEGRATION_PROJECTS='',
+            INTEGRATION_FILTER='',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(log, encoding='utf-8') as handle:
+            calls = [json.loads(line) for line in handle]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c[0] for c in calls], ['unpack', 'unpack'])
+        self.assertEqual([c[c.index('--expect-sha') + 1] for c in calls], [sha, sha])
+        self.assertEqual(
+            [os.path.basename(c[c.index('--bundle') + 1]) for c in calls],
+            ['l1.tar.gz', 'l2.tar.gz'],
+        )
+
+        # Missing bundle fails closed before invoking unpack again.
+        os.remove(os.path.join(bdir, 'l2.tar.gz'))
+        done = self.run_step(
+            'lane', UNPACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            BUNDLE_DIR=bdir,
+            UNIT_PROJECTS='tests/Unit/A/A.csproj\ntests/Unit/B/B.csproj',
+            INTEGRATION_PROJECTS='',
+            INTEGRATION_FILTER='',
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('expected 2 lane bundle(s)', done.stdout)
+
+        # Wrong bundle filename (count matches, l2 missing) fails closed too.
+        with open(os.path.join(bdir, 'l9.tar.gz'), 'wb') as handle:
+            handle.write(b'fake')
+        done = self.run_step(
+            'lane', UNPACK_LANE,
+            GITHUB_WORKSPACE=self.work,
+            BUNDLE_SCRIPT=script,
+            BUNDLE_DIR=bdir,
+            UNIT_PROJECTS='tests/Unit/A/A.csproj\ntests/Unit/B/B.csproj',
+            INTEGRATION_PROJECTS='',
+            INTEGRATION_FILTER='',
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('missing lane bundle', done.stdout)
+
+    def test_lane_tests_run_dll_under_build_once_off_dev_and_csproj_when_off_or_on_dev(self):
+        bindir, log = self.fake_dotnet()
+        path = bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin')
+        u1 = os.path.join(self.work, 'src', 'U1', 'bin', 'Release', 'net10.0', 'U1.dll')
+        u2 = os.path.join(self.work, 'src', 'U2', 'bin', 'Release', 'net9.0', 'U2.dll')
+        int_dll = os.path.join(self.work, 'src', 'I', 'bin', 'Release', 'net10.0', 'I.dll')
+        for p in (u1, u2, int_dll):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, 'w').close()
+
+        # build-once: true on test/uat -> runs dotnet test <assembly>.dll (unit + RLS slice)
+        for gate in ('test', 'uat'):
+            if os.path.exists(log):
+                os.remove(log)
+            done = self.run_step(
+                'lane', LANE_TESTS,
+                PATH=path, GATE=gate, BUILD_ONCE='true',
+                PROJECTS='src/U1/U1.csproj\nsrc/U2/U2.csproj',
+                UNIT_MODE='all', UNIT_FILTER='', INCREMENTAL='true', RLS='true',
+                INT_PROJECTS='src/I/I.csproj', INT_FILTER='Category=RLS',
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            with open(log, encoding='utf-8') as handle:
+                lines = handle.read().splitlines()
+            self.assertEqual(len(lines), 3, lines)
+            self.assertTrue(any(l.startswith('test src/U1/bin/Release/net10.0/U1.dll --nologo') for l in lines), lines)
+            self.assertTrue(any(l.startswith('test src/U2/bin/Release/net9.0/U2.dll --nologo') for l in lines), lines)
+            self.assertTrue(any(l.startswith('test src/I/bin/Release/net10.0/I.dll --nologo --filter Category=RLS') for l in lines), lines)
+            for l in lines:
+                self.assertNotIn('.csproj', l)
+                self.assertNotIn('--no-build', l)
+
+        # build-once: false (or GATE=dev even when build-once: true) -> runs csproj as before
+        for gate, bo in (('test', 'false'), ('uat', 'false'), ('dev', 'false'), ('dev', 'true')):
+            if os.path.exists(log):
+                os.remove(log)
+            done = self.run_step(
+                'lane', LANE_TESTS,
+                PATH=path, GATE=gate, BUILD_ONCE=bo,
+                PROJECTS='src/U1/U1.csproj',
+                UNIT_MODE='all', UNIT_FILTER='', INCREMENTAL='true', RLS='true',
+                INT_PROJECTS='src/I/I.csproj', INT_FILTER='Category=RLS',
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            with open(log, encoding='utf-8') as handle:
+                lines = handle.read().splitlines()
+            self.assertTrue(any(l.startswith('test src/U1/U1.csproj --no-build --no-restore -c Release') for l in lines), (gate, bo, lines))
+            self.assertTrue(any(l.startswith('test src/I/I.csproj --no-build --no-restore -c Release --nologo --filter Category=RLS') for l in lines), (gate, bo, lines))
+
+    def test_lane_tests_fail_before_dotnet_when_unpacked_dll_is_missing_or_ambiguous(self):
+        bindir, log = self.fake_dotnet()
+        path = bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin')
+        done = self.run_step(
+            'lane', LANE_TESTS,
+            PATH=path, GATE='test', BUILD_ONCE='true',
+            PROJECTS='src/Missing/Missing.csproj',
+            UNIT_MODE='all', UNIT_FILTER='', INCREMENTAL='false', RLS='false',
+            INT_PROJECTS='', INT_FILTER='',
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('is not there after the unpack', done.stdout)
+        self.assertFalse(os.path.exists(log))
+
+        # Ambiguous non-net10.0 TFMs fail closed rather than guessing.
+        for tfm in ('net8.0', 'net9.0'):
+            p = os.path.join(self.work, 'src', 'Multi', 'bin', 'Release', tfm, 'Multi.dll')
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'w', encoding='utf-8'):
+                pass
+        done = self.run_step(
+            'lane', LANE_TESTS,
+            PATH=path, GATE='test', BUILD_ONCE='true',
+            PROJECTS='src/Multi/Multi.csproj',
+            UNIT_MODE='all', UNIT_FILTER='', INCREMENTAL='false', RLS='false',
+            INT_PROJECTS='', INT_FILTER='',
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('is not there after the unpack', done.stdout)
+        self.assertFalse(os.path.exists(log))
+
+        # Missing RLS DLL fails the step too even when unit tests succeed.
+        u1 = os.path.join(self.work, 'src', 'U1', 'bin', 'Release', 'net10.0', 'U1.dll')
+        os.makedirs(os.path.dirname(u1), exist_ok=True)
+        with open(u1, 'w', encoding='utf-8'):
+            pass
+        done = self.run_step(
+            'lane', LANE_TESTS,
+            PATH=path, GATE='test', BUILD_ONCE='true',
+            PROJECTS='src/U1/U1.csproj',
+            UNIT_MODE='all', UNIT_FILTER='', INCREMENTAL='true', RLS='true',
+            INT_PROJECTS='src/MissingRls/MissingRls.csproj', INT_FILTER='Category=RLS',
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('is not there after the unpack', done.stdout)
+
+    def test_lane_tests_propagate_dotnet_failure_and_filter_under_build_once(self):
+        bindir, log = self.fake_dotnet(exit_code=1)
+        path = bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin')
+        root_dll = os.path.join(self.work, 'bin', 'Release', 'net10.0', 'RootTests.dll')
+        os.makedirs(os.path.dirname(root_dll), exist_ok=True)
+        with open(root_dll, 'w', encoding='utf-8'):
+            pass
+        done = self.run_step(
+            'lane', LANE_TESTS,
+            PATH=path, GATE='test', BUILD_ONCE='true',
+            PROJECTS='RootTests.csproj',
+            UNIT_MODE='filter', UNIT_FILTER='Category=Fast', INCREMENTAL='false', RLS='false',
+            INT_PROJECTS='', INT_FILTER='',
+        )
+        self.assertNotEqual(done.returncode, 0)
+        with open(log, encoding='utf-8') as handle:
+            line = handle.read().strip()
+        self.assertTrue(line.startswith('test ./bin/Release/net10.0/RootTests.dll --nologo --filter Category=Fast'), line)
+
+    def test_lane_filtered_integration_step_runs_dll_under_build_once_and_csproj_when_off(self):
+        bindir, log = self.fake_dotnet()
+        path = bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin')
+        int_dll = os.path.join(self.work, 'src', 'I', 'bin', 'Release', 'net10.0', 'I.dll')
+        os.makedirs(os.path.dirname(int_dll), exist_ok=True)
+        open(int_dll, 'w').close()
+
+        done = self.run_step('lane', LANE_INT_TESTS, PATH=path, GATE='test', BUILD_ONCE='true', PROJECTS='src/I/I.csproj', FILTER='Category=RLS')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(log, encoding='utf-8') as handle:
+            line = handle.read().strip()
+        self.assertTrue(line.startswith('test src/I/bin/Release/net10.0/I.dll --nologo --filter Category=RLS'), line)
+        self.assertNotIn('.csproj', line)
+
+        os.remove(log)
+        done = self.run_step('lane', LANE_INT_TESTS, PATH=path, GATE='test', BUILD_ONCE='false', PROJECTS='src/I/I.csproj', FILTER='Category=RLS')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(log, encoding='utf-8') as handle:
+            line = handle.read().strip()
+        self.assertTrue(line.startswith('test src/I/I.csproj --no-build --no-restore -c Release --nologo --filter Category=RLS'), line)
+
+        os.remove(log)
+        done = self.run_step('lane', LANE_INT_TESTS, PATH=path, GATE='test', BUILD_ONCE='true', PROJECTS='src/NoDll/NoDll.csproj', FILTER='Category=RLS')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('is not there after the unpack', done.stdout)
+        self.assertFalse(os.path.exists(log))
 
 
 if __name__ == '__main__':
