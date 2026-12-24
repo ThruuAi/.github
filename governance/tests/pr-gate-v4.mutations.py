@@ -112,6 +112,7 @@ MUTANTS = {
     'the lane is skipped when the plan is skipped (dev)': sub("    if: ${{ !cancelled() }}\n    runs-on:", "    runs-on:", expected=1),
     # lane reuses build-once bundle (ThruuAi/sm360#4530)
     'the lane skips when build fails (skipped-and-green)': sub("    needs: [plan, build]\n    if: ${{ !cancelled() }}\n", "    needs: [plan, build]\n    if: ${{ !cancelled() && (!inputs.build-once || needs.build.result == 'success') }}\n", expected=1),
+    'the lane unpacks every bundle into one workspace': sub('if [ "$i" -gt 1 ]; then ws="$copies/', 'if false; then ws="$copies/', expected=1),
     'the lane build-gate lets a failed build pass': sub('if [ "${BUILD_RESULT:-}" != "success" ]; then', 'if false; then', expected=1),
     'the lane build-gate also runs on dev': sub("        if: ${{ env.GATE != 'dev' && inputs.build-once }}\n", "        if: ${{ inputs.build-once }}\n", expected=1),
     'the lane still restores under build-once': sub("      - name: Restore\n        if: steps.scope.outputs.skip != 'true' && (env.GATE == 'dev' || !inputs.build-once)\n", "      - name: Restore\n        if: steps.scope.outputs.skip != 'true'\n", expected=1),

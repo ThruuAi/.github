@@ -706,7 +706,8 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          count="$(python3 - <<'PY'
+          list="$RUNNER_TEMP/lane-unpack.txt"
+          python3 - > "$list" <<'PY'
           import os, re
           unit_list = os.environ.get("UNIT_PROJECTS", "").split()
           assert unit_list, "build-once: unit-projects is empty"
@@ -725,21 +726,36 @@ jobs:
               d = p.rsplit("/", 1)[0] if "/" in p else "."
               if d not in dirs:
                   dirs.append(d)
-          print(len(dirs))
+          for d in dirs:
+              print(d)
           PY
-          )"
+          count="$(wc -l < "$list" | tr -d ' ')"
           actual="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name 'l*.tar.gz' | wc -l | tr -d ' ')"
           if [ "$actual" -ne "$count" ]; then
             echo "::error::build-once: expected $count lane bundle(s) in $BUNDLE_DIR, found $actual"
             exit 1
           fi
-          i=1
-          while [ "$i" -le "$count" ]; do
+          # One workspace per bundle. Test projects that reference the same web project carry the same obj/ assets, and every bundle
+          # numbers its `.bundle-roots/<n>` from 0; `unpack` refuses to write over a file. The first bundle goes into this checkout,
+          # every other one into its own copy, all copies taken before the first unpack.
+          copies="$RUNNER_TEMP/lane-ws"; rm -rf "$copies"; mkdir -p "$copies"
+          i=0
+          while IFS= read -r dir; do
+            i=$((i + 1))
+            if [ "$i" -gt 1 ]; then
+              mkdir "$copies/p_${dir//\//__}"
+              cp -a "$GITHUB_WORKSPACE/." "$copies/p_${dir//\//__}/"
+            fi
+          done < "$list"
+          i=0
+          while IFS= read -r dir; do
+            i=$((i + 1))
             bundle="$BUNDLE_DIR/l$i.tar.gz"
             [ -f "$bundle" ] || { echo "::error::build-once: missing lane bundle $bundle"; exit 1; }
-            python3 "$BUNDLE_SCRIPT" unpack --workspace "$GITHUB_WORKSPACE" --bundle "$bundle" --expect-sha "$sha"
-            i=$((i + 1))
-          done
+            ws="$GITHUB_WORKSPACE"
+            if [ "$i" -gt 1 ]; then ws="$copies/p_${dir//\//__}"; fi
+            python3 "$BUNDLE_SCRIPT" unpack --workspace "$ws" --bundle "$bundle" --expect-sha "$sha"
+          done < "$list"
 
       # Style and whitespace on the changed files only, against the base (HEAD^1 of the merge commit).
       # Deleted files are excluded; a pull request with no .cs change skips the step.
@@ -792,6 +808,8 @@ jobs:
             dir="${p%/*}"
             if [ "$dir" = "$p" ]; then dir="."; fi
             name="$(basename "$p" .csproj)"
+            # The unpack step gave every bundle but the first its own copy of the checkout.
+            if [ -d "$RUNNER_TEMP/lane-ws/p_${dir//\//__}" ]; then dir="$RUNNER_TEMP/lane-ws/p_${dir//\//__}/$dir"; fi
             if [ -f "$dir/bin/Release/net10.0/$name.dll" ]; then
               dll="$dir/bin/Release/net10.0/$name.dll"
               return 0
@@ -867,6 +885,8 @@ jobs:
             dir="${p%/*}"
             if [ "$dir" = "$p" ]; then dir="."; fi
             name="$(basename "$p" .csproj)"
+            # The unpack step gave every bundle but the first its own copy of the checkout.
+            if [ -d "$RUNNER_TEMP/lane-ws/p_${dir//\//__}" ]; then dir="$RUNNER_TEMP/lane-ws/p_${dir//\//__}/$dir"; fi
             if [ -f "$dir/bin/Release/net10.0/$name.dll" ]; then
               dll="$dir/bin/Release/net10.0/$name.dll"
               return 0

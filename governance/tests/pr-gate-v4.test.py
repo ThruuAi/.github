@@ -1352,6 +1352,41 @@ exit {exit_code}
         self.assertNotEqual(done.returncode, 0)
         self.assertIn('missing lane bundle', done.stdout)
 
+    def test_two_bundles_that_carry_the_same_file_unpack_apart_and_run_from_there(self):
+        # The real bundle script refuses to write over a file, and two test projects of one web project carry the same assets.
+        self.init_git()
+        script = os.path.join(self.work, 'infra', 'ci', 'strict_bundle.py')
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, 'w', encoding='utf-8') as handle:
+            handle.write("""import os, sys
+ws = sys.argv[sys.argv.index("--workspace") + 1]
+name = {"l1.tar.gz": "A", "l2.tar.gz": "B"}[os.path.basename(sys.argv[sys.argv.index("--bundle") + 1])]
+open(os.path.join(ws, "shared-asset"), "x").close()
+out = os.path.join(ws, "src", name, "bin", "Release", "net10.0")
+os.makedirs(out)
+open(os.path.join(out, name + ".dll"), "w").close()
+""")
+        bdir = os.path.join(self.temp, 'lane-bundle')
+        os.makedirs(bdir)
+        for bundle in ('l1.tar.gz', 'l2.tar.gz'):
+            open(os.path.join(bdir, bundle), 'wb').close()
+        done = self.run_step(
+            'lane', UNPACK_LANE, GITHUB_WORKSPACE=self.work, BUNDLE_SCRIPT=script, BUNDLE_DIR=bdir,
+            UNIT_PROJECTS='src/A/A.csproj', INTEGRATION_PROJECTS='src/B/B.csproj', INTEGRATION_FILTER='Category=RLS',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        bindir, log = self.fake_dotnet()
+        done = self.run_step(
+            'lane', LANE_TESTS, PATH=bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin'), GATE='test', BUILD_ONCE='true',
+            PROJECTS='src/A/A.csproj', UNIT_MODE='all', UNIT_FILTER='', INCREMENTAL='true', RLS='true',
+            INT_PROJECTS='src/B/B.csproj', INT_FILTER='Category=RLS',
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(log, encoding='utf-8') as handle:
+            ran = sorted(line.split()[1] for line in handle.read().splitlines())
+        copy = os.path.join(self.temp, 'lane-ws', 'p_src__B', 'src', 'B', 'bin', 'Release', 'net10.0', 'B.dll')
+        self.assertEqual(ran, sorted(['src/A/bin/Release/net10.0/A.dll', copy]))
+
     def test_lane_tests_run_dll_under_build_once_off_dev_and_csproj_when_off_or_on_dev(self):
         bindir, log = self.fake_dotnet()
         path = bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin')
